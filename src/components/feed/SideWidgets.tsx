@@ -1,46 +1,29 @@
 import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { Flame, TrendingUp, Trophy, UserPlus, Check, X, Radio, Sparkles, Users, Mars, Venus } from "lucide-react";
+import { Flame, TrendingUp, Trophy, UserPlus, Radio, Sparkles, Users, Mars, Venus } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { Avatar } from "@/components/chat/Avatar";
 import { WidgetSkeleton } from "@/components/feed/FeedSkeletons";
+import { FriendActionButton, useSocialGraph } from "@/lib/use-social-graph";
 import type { User } from "@/lib/chat-types";
-import type { FeedFriendship } from "@/lib/feed-types";
 
-export function FriendsWidget({ meId, profiles }: { meId: string; profiles: Record<string, User> }) {
-  const [friendships, setFriendships] = useState<FeedFriendship[]>([]);
-  const [loaded, setLoaded] = useState(false);
-
-  useEffect(() => {
-    async function load() {
-      const { data } = await supabase.from("friendships").select("*");
-      setFriendships((data ?? []) as FeedFriendship[]);
-      setLoaded(true);
-    }
-    load();
-    const ch = supabase.channel(`fr-${meId}`).on("postgres_changes", { event: "*", schema: "public", table: "friendships" }, () => load()).subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [meId]);
+export function FriendsWidget({
+  meId,
+  profiles,
+}: {
+  meId: string;
+  profiles: Record<string, User>;
+}) {
+  const { friendships, friendshipsLoaded, friendIds } = useSocialGraph();
 
   const pendingIn = friendships.filter((f) => f.receiver_id === meId && f.status === "pending");
-  const friendIds = new Set(friendships.filter((f) => f.status === "accepted").map((f) => f.sender_id === meId ? f.receiver_id : f.sender_id));
   const sentIds = new Set(friendships.filter((f) => f.sender_id === meId && f.status === "pending").map((f) => f.receiver_id));
   const friends = Array.from(friendIds).map((id) => profiles[id]).filter(Boolean) as User[];
   const suggestions = Object.values(profiles)
     .filter((u) => u.id !== meId && !friendIds.has(u.id) && !sentIds.has(u.id) && !u.isGuest && !u.isBot)
     .slice(0, 5);
 
-  async function accept(f: FeedFriendship) {
-    await supabase.from("friendships").update({ status: "accepted" }).eq("id", f.id);
-  }
-  async function reject(f: FeedFriendship) {
-    await supabase.from("friendships").delete().eq("id", f.id);
-  }
-  async function sendRequest(toId: string) {
-    await supabase.from("friendships").insert({ sender_id: meId, receiver_id: toId, status: "pending" });
-  }
-
-  if (!loaded) return <WidgetSkeleton rows={4} />;
+  if (!friendshipsLoaded) return <WidgetSkeleton rows={4} />;
 
   return (
     <div className="space-y-4">
@@ -53,20 +36,7 @@ export function FriendsWidget({ meId, profiles }: { meId: string; profiles: Reco
               <div key={f.id} className="group flex items-center gap-2.5 rounded-xl px-1.5 py-1.5 transition hover:bg-foreground/[0.04] dark:hover:bg-white/[0.04]">
                 <RingAvatar user={u} size={34} ring="fuchsia" />
                 <Link to="/u/$username" params={{ username: u.name }} className="flex-1 truncate text-sm font-semibold hover:underline">{u.name}</Link>
-                <button
-                  onClick={() => accept(f)}
-                  aria-label="Accept"
-                  className="rounded-full bg-gradient-to-r from-emerald-400 to-emerald-500 p-1.5 text-white shadow-[0_0_10px_rgba(16,185,129,0.5)] transition hover:scale-105"
-                >
-                  <Check className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  onClick={() => reject(f)}
-                  aria-label="Reject"
-                  className="rounded-full bg-foreground/[0.06] dark:bg-white/[0.06] p-1.5 text-muted-foreground ring-1 ring-inset ring-border/60 dark:ring-white/10 transition hover:bg-white/[0.1] hover:text-foreground"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                <FriendActionButton targetUserId={u.id} targetName={u.name} variant="sidebar" />
               </div>
             );
           })}
@@ -133,13 +103,7 @@ export function FriendsWidget({ meId, profiles }: { meId: string; profiles: Reco
             <div key={u.id} className="group flex items-center gap-2.5 rounded-xl px-1.5 py-1.5 transition hover:bg-foreground/[0.04] dark:hover:bg-white/[0.04]">
               <RingAvatar user={u} size={30} ring="violet" />
               <Link to="/u/$username" params={{ username: u.name }} className="flex-1 truncate text-sm font-semibold hover:underline">{u.name}</Link>
-              <button
-                onClick={() => sendRequest(u.id)}
-                aria-label={`Add ${u.name}`}
-                className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-violet-500/20 to-fuchsia-500/20 px-2.5 py-1 text-[11px] font-bold text-violet-700 dark:text-violet-200 ring-1 ring-inset ring-violet-400/30 transition hover:from-violet-500/35 hover:to-fuchsia-500/35 hover:text-white"
-              >
-                <UserPlus className="h-3 w-3" /> Add
-              </button>
+              <FriendActionButton targetUserId={u.id} targetName={u.name} variant="compact" />
             </div>
           ))}
         </PremiumCard>
@@ -249,12 +213,26 @@ export function ChatroomOnlineWidget() {
   }
 
   useEffect(() => {
-    load();
+    let cancelled = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleLoad = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (!cancelled) void load();
+      }, 2000);
+    };
+
+    void load();
     const ch = supabase
       .channel("chatroom-presence")
-      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => load())
+      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, scheduleLoad)
       .subscribe();
-    return () => { supabase.removeChannel(ch); };
+    return () => {
+      cancelled = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      supabase.removeChannel(ch);
+    };
   }, []);
 
   if (!loaded) {

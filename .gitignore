@@ -35,3 +35,14 @@ dist-ssr
 .env.local
 .env.*.local
 !.env.example
+.vercel
+
+.vercel/output/
+.env*
+
+supabase/.temp/
+
+supabase/.temp/
+
+qa-screenshots/
+test-results/

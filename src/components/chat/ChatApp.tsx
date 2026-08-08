@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Navigate } from "@tanstack/react-router";
-import { Flame, Award, PanelLeftOpen, Star, X } from "lucide-react";
+import { useServerFn } from "@tanstack/react-start";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Flame, Award, PanelLeftOpen, Star, X, MessageSquare } from "lucide-react";
 import { CommunityHub, useHubBadge } from "@/components/chat/CommunityHub";
 import { ChatThemeStore } from "@/components/chat/ChatThemeStore";
 import { useActiveChatTheme } from "@/lib/chat-themes";
@@ -25,20 +27,51 @@ import { FloatingDMDock } from "@/components/chat/FloatingDMDock";
 import { MobileDMMinimizedDock } from "@/components/chat/MobileDMMinimizedDock";
 import { TrioRoomsDock } from "@/components/chat/TrioRoomsDock";
 import { PresenceFeed } from "@/components/chat/PresenceFeed";
-import { DjFooter } from "@/components/chat/DjFooter";
+import { DjPlayerHost } from "@/components/chat/DjFooter";
 import { PollDiscoveryWidget } from "@/components/chat/PollDiscoveryWidget";
+import { Skeleton } from "@/components/ui/skeleton";
 import { ProfileModal, LeaderboardModal, AchievementsModal } from "@/components/chat/Modals";
 import { ScheduledAnnouncementsRunner } from "@/components/chat/ScheduledAnnouncements";
 import { ProfilePopupProvider } from "@/lib/profile-popup-context";
 import { ChatProfilePopupHost } from "@/components/chat/ChatProfilePopupHost";
 import { BADGE_MAP } from "@/lib/achievements";
 import { chatVariantFor } from "@/lib/theme-variants";
+import { useAuth } from "@/lib/auth-store";
+import { getDiscoveryPrefs } from "@/lib/discovery/functions";
+import { shouldShowFullScreenDiscovery } from "@/lib/discovery/country";
+import { YaarzoDiscoverySheet } from "@/components/discovery/YaarzoDiscoverySheet";
+import { readSidebarOpenPreference, writeSidebarOpenPreference } from "@/lib/sidebar-prefs";
+import { cn } from "@/lib/utils";
 
 interface EngageToast { key: number; kind: "buzz" | "streak" | "badge"; title: string; body: string; }
+
+/** Isolate sidebar render failures so chat/members/composer keep working. */
+class SidebarPanelBoundary extends Component<{ children: ReactNode; onFail?: () => void }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error("[SidebarPanelBoundary]", error);
+    this.props.onFail?.();
+  }
+
+  render() {
+    if (this.state.failed) return null;
+    return this.props.children;
+  }
+}
 
 export function ChatApp() {
   const chat = useOptionalChat();
   const { mode: homeMode } = useHomePageMode();
+  if (!chat) return <Navigate to={homeMode === "hero" ? "/heropage" : "/welcome"} replace />;
+  return <ChatAppLoaded chat={chat} />;
+}
+
+function ChatAppLoaded({ chat }: { chat: NonNullable<ReturnType<typeof useOptionalChat>> }) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [lbOpen, setLbOpen] = useState(false);
   const [achOpen, setAchOpen] = useState(false);
@@ -48,6 +81,17 @@ export function ChatApp() {
     typeof window !== "undefined" ? window.matchMedia("(max-width: 768px)").matches : false,
   );
   const [feedbotChip, setFeedbotChip] = useState<{ title: string; body: string } | null>(null);
+  const [discoveryOpen, setDiscoveryOpen] = useState(false);
+  const discoveryAutoChecked = useRef(false);
+  const { user } = useAuth();
+  const fetchDiscoveryPrefs = useServerFn(getDiscoveryPrefs);
+  const qc = useQueryClient();
+  const discoveryPrefsQ = useQuery({
+    queryKey: ["discovery-prefs"],
+    queryFn: () => fetchDiscoveryPrefs(),
+    enabled: Boolean(user && !user.isGuest),
+    staleTime: 60_000,
+  });
   const hubBadge = useHubBadge(hubOpen);
   useBotEventsNotifier();
 
@@ -69,6 +113,23 @@ export function ChatApp() {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
+
+  useEffect(() => {
+    const open = () => setDiscoveryOpen(true);
+    window.addEventListener("yaarzo:open-discovery", open);
+    return () => window.removeEventListener("yaarzo:open-discovery", open);
+  }, []);
+
+  useEffect(() => {
+    if (discoveryAutoChecked.current || !discoveryPrefsQ.data || !user || user.isGuest) return;
+    const cfg = discoveryPrefsQ.data.config;
+    const shouldOpen =
+      shouldShowFullScreenDiscovery(discoveryPrefsQ.data.prefs, cfg, {
+        requireAgain: cfg.requireOnboardingAgain,
+      }) && cfg.modules.chatrooms;
+    discoveryAutoChecked.current = true;
+    if (shouldOpen) setDiscoveryOpen(true);
+  }, [discoveryPrefsQ.data, user]);
 
   // Listen for open-hub events dispatched from MembersPanel / anywhere.
   useEffect(() => {
@@ -160,30 +221,21 @@ export function ChatApp() {
     const t = window.setTimeout(() => setFeedbotChip(null), 30_000);
     return () => window.clearTimeout(t);
   }, [feedbotChip]);
-  // Persist the user's sidebar open/closed choice across route switches and
-  // browser resizes. Only fall back to auto-collapse on phones when the user
-  // has never expressed a preference.
-  const [sidebarOpen, setSidebarOpenState] = useState<boolean>(() => {
-    if (typeof window === "undefined") return true;
-    const isMobile = window.matchMedia("(max-width: 768px)").matches;
-    try {
-      const saved = window.localStorage.getItem("palrgo:sidebarOpen");
-      if (saved === "1") return true;
-      if (saved === "0") return false;
-    } catch {
-      // ignore storage errors (private mode, etc.)
-    }
-    // Default: closed on mobile, open on desktop.
-    return !isMobile;
-  });
-  const setSidebarOpen = (next: boolean) => {
+  // SSR-safe default; hydrate saved preference after mount.
+  const [sidebarOpen, setSidebarOpenState] = useState(true);
+  const sidebarPrefHydrated = useRef(false);
+
+  useEffect(() => {
+    if (sidebarPrefHydrated.current) return;
+    sidebarPrefHydrated.current = true;
+    const mobile = window.matchMedia("(max-width: 768px)").matches;
+    setSidebarOpenState(readSidebarOpenPreference(mobile));
+  }, []);
+
+  const setSidebarOpen = useCallback((next: boolean) => {
     setSidebarOpenState(next);
-    try {
-      window.localStorage.setItem("palrgo:sidebarOpen", next ? "1" : "0");
-    } catch {
-      // ignore
-    }
-  };
+    writeSidebarOpenPreference(next);
+  }, []);
 
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -228,8 +280,6 @@ export function ChatApp() {
       window.removeEventListener("palrgo:badge", onBadge);
     };
   }, []);
-
-  if (!chat) return <Navigate to={homeMode === "hero" ? "/heropage" : "/welcome"} replace />;
 
   const { state, isDM } = chat;
   const { theme: chatTheme, refresh: refreshChatTheme } = useActiveChatTheme();
@@ -302,24 +352,35 @@ export function ChatApp() {
     <ProfilePopupProvider>
     <>
       <div ref={rootRef} data-chat-theme={chatTheme} data-theme-variant={chatVariantFor(chatTheme)} className="flex h-screen w-full overflow-hidden bg-background text-foreground">
+        <DjPlayerHost />
         {sidebarOpen && (
-          <>
-            <button
-              type="button"
-              aria-label="Close sidebar"
-              onClick={() => setSidebarOpen(false)}
-              className="fixed inset-0 z-30 bg-black/40 backdrop-blur-sm md:hidden"
-            />
-            <div className="fixed inset-y-0 left-0 z-40 w-[85vw] max-w-xs shadow-2xl md:static md:z-auto md:w-auto md:max-w-none md:shadow-none">
-              <Sidebar
-                onOpenProfile={() => setProfileOpen(true)}
-                onOpenLeaderboard={() => setLbOpen(true)}
-                onOpenAchievements={() => setAchOpen(true)}
-                onCollapse={() => setSidebarOpen(false)}
-              />
-            </div>
-          </>
+          <button
+            type="button"
+            aria-label="Close sidebar"
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-30 bg-black/40 backdrop-blur-sm md:hidden"
+          />
         )}
+        <div
+          className={cn(
+            "fixed inset-y-0 left-0 z-40 w-[85vw] max-w-xs shadow-2xl transition-[transform,width,opacity] duration-200 ease-out",
+            "md:static md:z-auto md:shrink-0 md:shadow-none",
+            sidebarOpen
+              ? "translate-x-0 md:w-auto md:max-w-none md:opacity-100"
+              : "-translate-x-full pointer-events-none md:pointer-events-none md:w-0 md:max-w-0 md:translate-x-0 md:overflow-hidden md:opacity-0",
+          )}
+          aria-hidden={!sidebarOpen}
+        >
+          <SidebarPanelBoundary onFail={() => setSidebarOpen(false)}>
+            <Sidebar
+              onOpenProfile={() => setProfileOpen(true)}
+              onOpenLeaderboard={() => setLbOpen(true)}
+              onOpenAchievements={() => setAchOpen(true)}
+              onCollapse={() => setSidebarOpen(false)}
+              onSelectDiscoveryChannel={(id) => chat.joinRoom(id)}
+            />
+          </SidebarPanelBoundary>
+        </div>
         <main className="relative flex h-full min-w-0 flex-1 flex-col">
           {!sidebarOpen && (
             <button
@@ -358,7 +419,7 @@ export function ChatApp() {
                   {!activeIsDM && chatTheme === "gaming_arena" && (
                     <GamingArenaHero channelId={state.activeChannel} />
                   )}
-                  <MessageList channelId={state.activeChannel} />
+                  <ChatChannelBody channelId={state.activeChannel} activeIsDM={activeIsDM} />
                   <PresenceFeed channelId={state.activeChannel} />
 
                 </div>
@@ -394,13 +455,12 @@ export function ChatApp() {
                   </div>
                 )}
 
-                <MessageInput />
+                <div className="chat-composer-footer shrink-0">
+                  <MessageInput />
+                </div>
               </>
             );
           })()}
-
-
-          <DjFooter />
         </main>
         {!isDM(state.activeChannel) && <MembersPanel roomId={state.activeChannel} />}
         <FloatingDMDock />
@@ -417,6 +477,14 @@ export function ChatApp() {
           onThemeChange={refreshChatTheme}
         />
         <CommunityHub open={hubOpen} onOpenChange={setHubOpen} isMobile={isMobile} />
+        <YaarzoDiscoverySheet
+          open={discoveryOpen}
+          onOpenChange={setDiscoveryOpen}
+          isMobile={isMobile}
+          onSaved={() => {
+            void qc.invalidateQueries({ queryKey: ["chatroom-discovery"] });
+          }}
+        />
         <ChatProfilePopupHost />
       </div>
 
@@ -441,4 +509,65 @@ export function ChatApp() {
     </>
     </ProfilePopupProvider>
   );
+}
+
+function ChatChannelBody({ channelId, activeIsDM }: { channelId: string; activeIsDM: boolean }) {
+  const chat = useOptionalChat();
+  const [hydrating, setHydrating] = useState(true);
+  const messages = chat?.channelMessages(channelId) ?? [];
+  const room = chat?.state.rooms[channelId];
+  const isRemoteChannel =
+    channelId === "lobby" ||
+    channelId === "games" ||
+    channelId.startsWith("dm:") ||
+    !!room?.dbBacked;
+
+  useEffect(() => {
+    setHydrating(true);
+    const maxWait = window.setTimeout(() => setHydrating(false), 1200);
+    return () => window.clearTimeout(maxWait);
+  }, [channelId]);
+
+  useEffect(() => {
+    if (!isRemoteChannel) {
+      setHydrating(false);
+      return;
+    }
+    if (messages.length > 0) {
+      setHydrating(false);
+    }
+  }, [channelId, isRemoteChannel, messages.length]);
+
+  if (!chat) return null;
+
+  if (hydrating && isRemoteChannel) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4" aria-busy="true" aria-label="Loading messages">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="flex items-start gap-3">
+            <Skeleton className="h-9 w-9 shrink-0 rounded-full" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <Skeleton className="h-3 w-24" />
+              <Skeleton className="h-4 w-full max-w-md" />
+              {i % 2 === 0 && <Skeleton className="h-4 w-2/3 max-w-sm" />}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  if (!activeIsDM && messages.length === 0) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+        <MessageSquare className="h-10 w-10 text-muted-foreground" aria-hidden />
+        <h3 className="text-sm font-semibold">No messages yet</h3>
+        <p className="max-w-xs text-xs text-muted-foreground">
+          Be the first to say something in {chat.channelLabel(channelId)}.
+        </p>
+      </div>
+    );
+  }
+
+  return <MessageList channelId={channelId} />;
 }

@@ -1,0 +1,533 @@
+-- Pages CMS taxonomy + custom_pages extensions (Phase 1)
+-- Blog untouched. custom_pages.content remains canonical main body (no main_content column).
+
+-- ---------------------------------------------------------------------------
+-- Taxonomy tables
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE public.page_countries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  iso_code TEXT,
+  language TEXT NOT NULL DEFAULT 'en',
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  seo_enabled BOOLEAN NOT NULL DEFAULT true,
+  hub_page_id UUID,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.page_states (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  country_id UUID NOT NULL REFERENCES public.page_countries(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  language TEXT NOT NULL DEFAULT 'en',
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  seo_enabled BOOLEAN NOT NULL DEFAULT true,
+  hub_page_id UUID,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (country_id, slug)
+);
+
+CREATE TABLE public.page_cities (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  country_id UUID NOT NULL REFERENCES public.page_countries(id) ON DELETE CASCADE,
+  state_id UUID REFERENCES public.page_states(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  alt_names TEXT[] NOT NULL DEFAULT '{}',
+  population BIGINT,
+  seo_priority INTEGER NOT NULL DEFAULT 5,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  seo_enabled BOOLEAN NOT NULL DEFAULT true,
+  hub_page_id UUID,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (country_id, slug)
+);
+
+CREATE TABLE public.page_categories (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  parent_id UUID REFERENCES public.page_categories(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  description TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  seo_enabled BOOLEAN NOT NULL DEFAULT true,
+  hub_page_id UUID,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.page_keyword_groups (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  primary_pattern TEXT NOT NULL DEFAULT '{city} chat room',
+  title_pattern TEXT,
+  meta_title_pattern TEXT,
+  meta_description_pattern TEXT,
+  h1_pattern TEXT,
+  slug_pattern TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.page_templates (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  description TEXT,
+  intro_template TEXT,
+  content_template TEXT,
+  faq_template JSONB,
+  cta_template JSONB,
+  meta_title_template TEXT,
+  meta_description_template TEXT,
+  h1_template TEXT,
+  is_default BOOLEAN NOT NULL DEFAULT false,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Programmatic internal-link rules (extends existing internal_link_targets system)
+CREATE TABLE public.page_internal_link_rules (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  description TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  priority INTEGER NOT NULL DEFAULT 5,
+  source_page_type TEXT,
+  source_country_id UUID REFERENCES public.page_countries(id) ON DELETE SET NULL,
+  source_state_id UUID REFERENCES public.page_states(id) ON DELETE SET NULL,
+  source_city_id UUID REFERENCES public.page_cities(id) ON DELETE SET NULL,
+  source_category_id UUID REFERENCES public.page_categories(id) ON DELETE SET NULL,
+  target_type TEXT NOT NULL DEFAULT 'custom_page'
+    CHECK (target_type IN ('custom_page', 'internal_link_target', 'hub')),
+  target_page_id UUID,
+  target_internal_link_id UUID REFERENCES public.internal_link_targets(id) ON DELETE SET NULL,
+  anchor_pattern TEXT,
+  max_links_per_page INTEGER NOT NULL DEFAULT 5,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Canonical resolved internal links per page (source of truth).
+-- custom_pages.internal_links_json is optional derived/cache only — never an independent editable source.
+CREATE TABLE public.page_internal_links (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  page_id UUID NOT NULL,
+  target_page_id UUID,
+  internal_link_target_id UUID REFERENCES public.internal_link_targets(id) ON DELETE SET NULL,
+  anchor_text TEXT NOT NULL,
+  target_url TEXT NOT NULL,
+  rule_id UUID REFERENCES public.page_internal_link_rules(id) ON DELETE SET NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_manual BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (page_id, target_url, anchor_text)
+);
+
+CREATE TABLE public.page_bulk_jobs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+  page_type TEXT,
+  config JSONB NOT NULL DEFAULT '{}',
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  created_count INTEGER NOT NULL DEFAULT 0,
+  updated_count INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  errors JSONB,
+  started_at TIMESTAMPTZ,
+  finished_at TIMESTAMPTZ,
+  created_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.page_history (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  page_id UUID NOT NULL,
+  action TEXT NOT NULL,
+  snapshot JSONB,
+  changed_by UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.page_cms_settings (
+  id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  default_template_id UUID REFERENCES public.page_templates(id) ON DELETE SET NULL,
+  default_language TEXT NOT NULL DEFAULT 'en',
+  bulk_default_status TEXT NOT NULL DEFAULT 'draft',
+  settings JSONB NOT NULL DEFAULT '{}',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.page_saved_filters (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  filter_json JSONB NOT NULL DEFAULT '{}',
+  created_by UUID,
+  is_shared BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- custom_pages extensions (content stays in content column)
+-- ---------------------------------------------------------------------------
+
+-- Status CHECK: verified production values before apply (expected: draft|published only).
+-- Extends allowed set for Phase 2 (scheduled|archived) without rewriting existing rows.
+ALTER TABLE public.custom_pages
+  DROP CONSTRAINT IF EXISTS custom_pages_status_check;
+
+ALTER TABLE public.custom_pages
+  ADD CONSTRAINT custom_pages_status_check
+  CHECK (status IN ('draft', 'scheduled', 'published', 'archived'));
+
+ALTER TABLE public.custom_pages
+  ADD COLUMN IF NOT EXISTS page_type TEXT
+    CHECK (page_type IS NULL OR page_type IN (
+      'static', 'country', 'state', 'city', 'category',
+      'country_category', 'state_category', 'city_category',
+      'keyword', 'custom_seo', 'hub'
+    )),
+  ADD COLUMN IF NOT EXISTS country_id UUID REFERENCES public.page_countries(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS state_id UUID REFERENCES public.page_states(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS city_id UUID REFERENCES public.page_cities(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES public.page_categories(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS keyword_group_id UUID REFERENCES public.page_keyword_groups(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS template_id UUID REFERENCES public.page_templates(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS h1 TEXT,
+  ADD COLUMN IF NOT EXISTS primary_keyword TEXT,
+  ADD COLUMN IF NOT EXISTS secondary_keywords TEXT[] NOT NULL DEFAULT '{}',
+  ADD COLUMN IF NOT EXISTS language TEXT NOT NULL DEFAULT 'en',
+  ADD COLUMN IF NOT EXISTS intro_content TEXT,
+  ADD COLUMN IF NOT EXISTS faq_content JSONB,
+  ADD COLUMN IF NOT EXISTS cta_content JSONB,
+  -- Nullable: no mass backfill (avoids bumping existing updated_at). Phase 2 derives on save/display.
+  ADD COLUMN IF NOT EXISTS content_status TEXT
+    CHECK (content_status IS NULL OR content_status IN ('empty', 'partial', 'complete')),
+  ADD COLUMN IF NOT EXISTS seo_score INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS internal_link_count INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS parent_page_id UUID REFERENCES public.custom_pages(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS hub_page_id UUID REFERENCES public.custom_pages(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS internal_links_json JSONB;
+
+-- Hub FKs on taxonomy (deferred until custom_pages rows exist)
+ALTER TABLE public.page_countries
+  ADD CONSTRAINT page_countries_hub_page_fk
+  FOREIGN KEY (hub_page_id) REFERENCES public.custom_pages(id) ON DELETE SET NULL;
+
+ALTER TABLE public.page_states
+  ADD CONSTRAINT page_states_hub_page_fk
+  FOREIGN KEY (hub_page_id) REFERENCES public.custom_pages(id) ON DELETE SET NULL;
+
+ALTER TABLE public.page_cities
+  ADD CONSTRAINT page_cities_hub_page_fk
+  FOREIGN KEY (hub_page_id) REFERENCES public.custom_pages(id) ON DELETE SET NULL;
+
+ALTER TABLE public.page_categories
+  ADD CONSTRAINT page_categories_hub_page_fk
+  FOREIGN KEY (hub_page_id) REFERENCES public.custom_pages(id) ON DELETE SET NULL;
+
+ALTER TABLE public.page_internal_links
+  ADD CONSTRAINT page_internal_links_page_fk
+  FOREIGN KEY (page_id) REFERENCES public.custom_pages(id) ON DELETE CASCADE;
+
+ALTER TABLE public.page_internal_links
+  ADD CONSTRAINT page_internal_links_target_page_fk
+  FOREIGN KEY (target_page_id) REFERENCES public.custom_pages(id) ON DELETE SET NULL;
+
+ALTER TABLE public.page_internal_link_rules
+  ADD CONSTRAINT page_internal_link_rules_target_page_fk
+  FOREIGN KEY (target_page_id) REFERENCES public.custom_pages(id) ON DELETE SET NULL;
+
+ALTER TABLE public.page_history
+  ADD CONSTRAINT page_history_page_fk
+  FOREIGN KEY (page_id) REFERENCES public.custom_pages(id) ON DELETE CASCADE;
+
+-- ---------------------------------------------------------------------------
+-- Indexes
+-- ---------------------------------------------------------------------------
+
+CREATE INDEX idx_page_countries_slug ON public.page_countries(slug);
+CREATE INDEX idx_page_countries_active ON public.page_countries(is_active) WHERE is_active = true;
+
+CREATE INDEX idx_page_states_country ON public.page_states(country_id);
+CREATE INDEX idx_page_states_slug ON public.page_states(country_id, slug);
+
+CREATE INDEX idx_page_cities_country ON public.page_cities(country_id);
+CREATE INDEX idx_page_cities_state ON public.page_cities(state_id);
+CREATE INDEX idx_page_cities_slug ON public.page_cities(country_id, slug);
+CREATE INDEX idx_page_cities_seo_priority ON public.page_cities(seo_priority DESC);
+
+CREATE INDEX idx_page_categories_parent ON public.page_categories(parent_id);
+CREATE INDEX idx_page_categories_slug ON public.page_categories(slug);
+
+CREATE INDEX idx_page_keyword_groups_slug ON public.page_keyword_groups(slug);
+
+CREATE INDEX idx_page_templates_default ON public.page_templates(is_default) WHERE is_default = true;
+
+CREATE INDEX idx_page_internal_link_rules_active ON public.page_internal_link_rules(is_active) WHERE is_active = true;
+CREATE INDEX idx_page_internal_links_page ON public.page_internal_links(page_id);
+CREATE INDEX idx_page_internal_links_target ON public.page_internal_links(internal_link_target_id);
+
+CREATE INDEX idx_page_bulk_jobs_status ON public.page_bulk_jobs(status, created_at DESC);
+CREATE INDEX idx_page_history_page ON public.page_history(page_id, created_at DESC);
+
+CREATE INDEX idx_custom_pages_page_type_status ON public.custom_pages(page_type, status);
+CREATE INDEX idx_custom_pages_country_type_status ON public.custom_pages(country_id, page_type, status);
+CREATE INDEX idx_custom_pages_city_category ON public.custom_pages(city_id, category_id);
+CREATE INDEX idx_custom_pages_keyword_group ON public.custom_pages(keyword_group_id);
+CREATE INDEX idx_custom_pages_content_status_noindex ON public.custom_pages(content_status, noindex);
+CREATE INDEX idx_custom_pages_updated_at ON public.custom_pages(updated_at DESC);
+CREATE INDEX idx_custom_pages_published_indexable
+  ON public.custom_pages(status, noindex)
+  WHERE status = 'published' AND noindex = false;
+CREATE INDEX idx_custom_pages_list_filter
+  ON public.custom_pages(status, page_type, content_status, updated_at DESC);
+
+-- ---------------------------------------------------------------------------
+-- RLS + grants
+-- No content_status backfill: preserves existing custom_pages.updated_at.
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE public.page_countries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_states ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_cities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_categories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_keyword_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_internal_link_rules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_internal_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_bulk_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_cms_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.page_saved_filters ENABLE ROW LEVEL SECURITY;
+
+-- Taxonomy readable publicly when active; CMS admin tables are not anon-readable.
+GRANT SELECT ON public.page_countries, public.page_states, public.page_cities,
+  public.page_categories, public.page_keyword_groups, public.page_templates TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.page_countries, public.page_states,
+  public.page_cities, public.page_categories, public.page_keyword_groups,
+  public.page_templates, public.page_internal_link_rules, public.page_internal_links,
+  public.page_bulk_jobs, public.page_history, public.page_cms_settings,
+  public.page_saved_filters TO authenticated;
+GRANT ALL ON public.page_countries, public.page_states, public.page_cities,
+  public.page_categories, public.page_keyword_groups, public.page_templates,
+  public.page_internal_link_rules, public.page_internal_links, public.page_bulk_jobs,
+  public.page_history, public.page_cms_settings, public.page_saved_filters TO service_role;
+
+CREATE POLICY "Public reads active page countries" ON public.page_countries
+  FOR SELECT USING (is_active OR public.is_admin(auth.uid()));
+CREATE POLICY "Admins manage page countries" ON public.page_countries
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Public reads active page states" ON public.page_states
+  FOR SELECT USING (is_active OR public.is_admin(auth.uid()));
+CREATE POLICY "Admins manage page states" ON public.page_states
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Public reads active page cities" ON public.page_cities
+  FOR SELECT USING (is_active OR public.is_admin(auth.uid()));
+CREATE POLICY "Admins manage page cities" ON public.page_cities
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Public reads active page categories" ON public.page_categories
+  FOR SELECT USING (is_active OR public.is_admin(auth.uid()));
+CREATE POLICY "Admins manage page categories" ON public.page_categories
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Public reads active keyword groups" ON public.page_keyword_groups
+  FOR SELECT USING (is_active OR public.is_admin(auth.uid()));
+CREATE POLICY "Admins manage keyword groups" ON public.page_keyword_groups
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Public reads active page templates" ON public.page_templates
+  FOR SELECT USING (is_active OR public.is_admin(auth.uid()));
+CREATE POLICY "Admins manage page templates" ON public.page_templates
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Admins manage internal link rules" ON public.page_internal_link_rules
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+-- Admin-only: public rendering must resolve links server-side (service role / admin).
+-- Prevents enumerating unpublished page URLs via target_url / target_page_id.
+CREATE POLICY "Admins manage page internal links" ON public.page_internal_links
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Admins manage bulk jobs" ON public.page_bulk_jobs
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE POLICY "Admins read page history" ON public.page_history
+  FOR SELECT TO authenticated USING (public.is_admin(auth.uid()));
+CREATE POLICY "Admins insert page history" ON public.page_history
+  FOR INSERT TO authenticated WITH CHECK (public.is_admin(auth.uid()));
+
+-- Admin-only CMS config (default_template_id, bulk_default_status, settings JSONB).
+CREATE POLICY "Admins manage page cms settings" ON public.page_cms_settings
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+-- Admin Pages CMS filters — not writable/readable by normal authenticated users.
+CREATE POLICY "Admins manage saved filters" ON public.page_saved_filters
+  FOR ALL TO authenticated
+  USING (public.is_admin(auth.uid())) WITH CHECK (public.is_admin(auth.uid()));
+
+CREATE TRIGGER trg_page_countries_updated
+  BEFORE UPDATE ON public.page_countries
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_states_updated
+  BEFORE UPDATE ON public.page_states
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_cities_updated
+  BEFORE UPDATE ON public.page_cities
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_categories_updated
+  BEFORE UPDATE ON public.page_categories
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_keyword_groups_updated
+  BEFORE UPDATE ON public.page_keyword_groups
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_templates_updated
+  BEFORE UPDATE ON public.page_templates
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_internal_link_rules_updated
+  BEFORE UPDATE ON public.page_internal_link_rules
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_internal_links_updated
+  BEFORE UPDATE ON public.page_internal_links
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_bulk_jobs_updated
+  BEFORE UPDATE ON public.page_bulk_jobs
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_saved_filters_updated
+  BEFORE UPDATE ON public.page_saved_filters
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+CREATE TRIGGER trg_page_cms_settings_updated
+  BEFORE UPDATE ON public.page_cms_settings
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+
+-- ---------------------------------------------------------------------------
+-- Seed taxonomy (no custom_pages rows created or modified)
+-- ---------------------------------------------------------------------------
+
+INSERT INTO public.page_countries (name, slug, iso_code, language, sort_order)
+VALUES
+  ('India', 'india', 'IN', 'en', 1),
+  ('Pakistan', 'pakistan', 'PK', 'en', 2)
+ON CONFLICT (slug) DO NOTHING;
+
+INSERT INTO public.page_states (country_id, name, slug, sort_order)
+SELECT c.id, v.name, v.slug, v.sort_order
+FROM public.page_countries c
+CROSS JOIN (VALUES
+  ('Punjab', 'punjab', 1),
+  ('Sindh', 'sindh', 2),
+  ('Khyber Pakhtunkhwa', 'khyber-pakhtunkhwa', 3),
+  ('Balochistan', 'balochistan', 4)
+) AS v(name, slug, sort_order)
+WHERE c.slug = 'pakistan'
+ON CONFLICT (country_id, slug) DO NOTHING;
+
+INSERT INTO public.page_states (country_id, name, slug, sort_order)
+SELECT c.id, v.name, v.slug, v.sort_order
+FROM public.page_countries c
+CROSS JOIN (VALUES
+  ('Punjab', 'punjab-in', 1),
+  ('Maharashtra', 'maharashtra', 2),
+  ('Delhi', 'delhi', 3)
+) AS v(name, slug, sort_order)
+WHERE c.slug = 'india'
+ON CONFLICT (country_id, slug) DO NOTHING;
+
+INSERT INTO public.page_cities (country_id, state_id, name, slug, seo_priority, sort_order)
+SELECT c.id, s.id, v.name, v.slug, v.seo_priority, v.sort_order
+FROM public.page_countries c
+JOIN public.page_states s ON s.country_id = c.id AND s.slug = 'punjab'
+CROSS JOIN (VALUES
+  ('Lahore', 'lahore', 10, 1),
+  ('Rawalpindi', 'rawalpindi', 7, 2),
+  ('Faisalabad', 'faisalabad', 6, 3)
+) AS v(name, slug, seo_priority, sort_order)
+WHERE c.slug = 'pakistan'
+ON CONFLICT (country_id, slug) DO NOTHING;
+
+INSERT INTO public.page_cities (country_id, state_id, name, slug, seo_priority, sort_order)
+SELECT c.id, s.id, v.name, v.slug, v.seo_priority, v.sort_order
+FROM public.page_countries c
+JOIN public.page_states s ON s.country_id = c.id AND s.slug = 'sindh'
+CROSS JOIN (VALUES
+  ('Karachi', 'karachi', 10, 1),
+  ('Hyderabad', 'hyderabad', 5, 2)
+) AS v(name, slug, seo_priority, sort_order)
+WHERE c.slug = 'pakistan'
+ON CONFLICT (country_id, slug) DO NOTHING;
+
+INSERT INTO public.page_categories (name, slug, description, sort_order)
+VALUES
+  ('Chat Rooms', 'chat-rooms', 'General chat room landing pages', 1),
+  ('Girls Chat', 'girls-chat', 'Girls chat room pages', 2),
+  ('Dating Chat', 'dating-chat', 'Dating chat room pages', 3)
+ON CONFLICT (slug) DO NOTHING;
+
+INSERT INTO public.page_keyword_groups (name, slug, primary_pattern, title_pattern, meta_title_pattern, meta_description_pattern, h1_pattern, slug_pattern)
+VALUES (
+  'City Chat Room',
+  'city-chat-room',
+  '{city} chat room',
+  '{primary_keyword} | {brand}',
+  '{primary_keyword} | Free Online Chat on {brand}',
+  'Join free {city} chat rooms on {brand}. Meet people, make friends, and chat online with locals.',
+  '{primary_keyword}',
+  '{city}-chat-room'
+)
+ON CONFLICT (slug) DO NOTHING;
+
+INSERT INTO public.page_templates (name, slug, description, intro_template, content_template, meta_title_template, meta_description_template, h1_template, is_default, is_active)
+VALUES (
+  'Default City Chat Room',
+  'default-city-chat-room',
+  'Default template for city chat room SEO pages',
+  '<p>Welcome to {primary_keyword} on {brand}.</p>',
+  '<p>Chat online with people from {city}, {state}, {country}.</p>',
+  '{primary_keyword} | {brand}',
+  'Join free {city} chat rooms on {brand}. Meet locals and chat online anytime.',
+  '{primary_keyword}',
+  true,
+  true
+)
+ON CONFLICT (slug) DO NOTHING;
+
+INSERT INTO public.page_cms_settings (id, default_language, bulk_default_status)
+SELECT 1, 'en', 'draft'
+WHERE NOT EXISTS (SELECT 1 FROM public.page_cms_settings WHERE id = 1);
+
+UPDATE public.page_cms_settings
+SET default_template_id = (SELECT id FROM public.page_templates WHERE slug = 'default-city-chat-room' LIMIT 1)
+WHERE id = 1 AND default_template_id IS NULL;

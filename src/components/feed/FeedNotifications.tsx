@@ -1,76 +1,148 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { Bell, Check } from "lucide-react";
-import { supabase } from "@/integrations/supabase/client";
 import { Avatar } from "@/components/chat/Avatar";
 import type { User } from "@/lib/chat-types";
+import {
+  useNotifications,
+  navigateForNotification,
+  notificationKindLabel,
+  previewText,
+  timeAgo,
+  type AppNotification,
+  type FeedNotification,
+} from "@/lib/use-notifications";
+import { markDmConversationRead } from "@/lib/dm-read";
 
-interface Notification {
-  id: string;
-  user_id: string;
-  actor_id: string | null;
-  kind: string;
-  target_type: string | null;
-  target_id: string | null;
-  payload: { text?: string } | null;
-  read: boolean;
-  created_at: string;
+export type { AppNotification, FeedNotification };
+
+export { useNotifications, useNotifications as useFeedNotifications };
+
+function NotificationRow({
+  n,
+  profiles,
+  onActivate,
+  compact = false,
+}: {
+  n: AppNotification;
+  profiles: Record<string, User>;
+  onActivate: (n: AppNotification) => void;
+  compact?: boolean;
+}) {
+  const actor = n.actor_id ? profiles[n.actor_id] : null;
+  const body = previewText(n.payload);
+  return (
+    <button
+      type="button"
+      onClick={() => onActivate(n)}
+      className={`flex w-full items-start gap-2 border-b border-border/40 text-left hover:bg-accent ${compact ? "px-3 py-2 text-sm" : "min-h-11 px-4 py-3 text-sm"} ${!n.read ? "bg-primary/5" : ""}`}
+    >
+      {actor ? <Avatar user={actor} size={compact ? 32 : 36} /> : <div className={`${compact ? "h-8 w-8" : "h-9 w-9"} shrink-0 rounded-full bg-muted`} />}
+      <div className="min-w-0 flex-1">
+        <div className="truncate">
+          <span className="font-semibold">{actor?.name ?? "Someone"}</span>{" "}
+          <span className="text-muted-foreground">{notificationKindLabel(n.kind)}</span>
+        </div>
+        {body && (
+          <div className="truncate text-xs text-muted-foreground">{body}</div>
+        )}
+        <div className="mt-0.5 text-[10px] text-muted-foreground">{timeAgo(n.created_at)} ago</div>
+      </div>
+      {!n.read && <span className="mt-2 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden />}
+    </button>
+  );
 }
 
-function timeAgo(iso: string) {
-  const d = Date.now() - new Date(iso).getTime();
-  const s = Math.floor(d / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  return `${Math.floor(h / 24)}d`;
-}
+export function FeedNotificationPanel({
+  meId,
+  profiles,
+  onOpenFindFriends,
+}: {
+  meId: string;
+  profiles: Record<string, User>;
+  onOpenFindFriends?: () => void;
+}) {
+  const navigate = useNavigate();
+  const { items, unread, markAllRead, markOne, markDmChannelRead } = useNotifications();
 
-const KIND_LABELS: Record<string, string> = {
-  friend_post: "shared a new post",
-  friend_comment: "commented on a post",
-};
-
-export function FeedNotifications({ meId, profiles }: { meId: string; profiles: Record<string, User> }) {
-  const [items, setItems] = useState<Notification[]>([]);
-  const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    if (!meId) return;
-    async function load() {
-      const { data } = await supabase
-        .from("notifications")
-        .select("*")
-        .eq("user_id", meId)
-        .order("created_at", { ascending: false })
-        .limit(20);
-      setItems((data ?? []) as Notification[]);
+  const onActivate = useCallback(async (n: AppNotification) => {
+    if (n.target_type === "dm" && n.target_id) {
+      markDmChannelRead(n.target_id);
+      if (meId) void markDmConversationRead(meId, n.target_id);
+    } else {
+      await markOne(n.id);
     }
-    load();
-    const ch = supabase
-      .channel(`notif-${meId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "notifications", filter: `user_id=eq.${meId}` }, () => load())
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [meId]);
+    await navigateForNotification(n, navigate, profiles, onOpenFindFriends);
+  }, [markOne, markDmChannelRead, meId, navigate, profiles, onOpenFindFriends]);
 
-  const unread = useMemo(() => items.filter(i => !i.read).length, [items]);
-
-  async function markAllRead() {
-    if (!unread) return;
-    await supabase.from("notifications").update({ read: true }).eq("user_id", meId).eq("read", false);
+  if (!meId) {
+    return (
+      <div className="feed-card p-10 text-center">
+        <Bell className="mx-auto h-10 w-10 text-muted-foreground/50" />
+        <p className="mt-3 text-base font-semibold">Sign in for notifications</p>
+      </div>
+    );
   }
 
-  async function markOne(id: string) {
-    await supabase.from("notifications").update({ read: true }).eq("id", id);
-  }
+  return (
+    <div className="feed-card overflow-hidden">
+      <div className="flex min-h-11 items-center justify-between border-b border-border px-4 py-2">
+        <div className="text-sm font-bold">Notifications</div>
+        {unread > 0 && (
+          <button
+            type="button"
+            onClick={() => void markAllRead()}
+            className="inline-flex min-h-11 items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold text-primary hover:bg-primary/10"
+          >
+            <Check className="h-3.5 w-3.5" /> Mark all read
+          </button>
+        )}
+      </div>
+      {items.length === 0 ? (
+        <p className="px-4 py-10 text-center text-sm text-muted-foreground">No notifications yet.</p>
+      ) : (
+        <div className="max-h-[min(70vh,640px)] overflow-y-auto">
+          {items.map(n => (
+            <NotificationRow key={n.id} n={n} profiles={profiles} onActivate={onActivate} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function FeedNotifications({
+  meId,
+  profiles,
+  onOpenFindFriends,
+}: {
+  meId: string;
+  profiles: Record<string, User>;
+  onOpenFindFriends?: () => void;
+}) {
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const { items, unread, markAllRead, markOne, markDmChannelRead } = useNotifications();
+
+  const onActivate = useCallback(async (n: AppNotification) => {
+    if (n.target_type === "dm" && n.target_id) {
+      markDmChannelRead(n.target_id);
+      if (meId) void markDmConversationRead(meId, n.target_id);
+    } else {
+      await markOne(n.id);
+    }
+    setOpen(false);
+    await navigateForNotification(n, navigate, profiles, onOpenFindFriends);
+  }, [markOne, markDmChannelRead, meId, navigate, profiles, onOpenFindFriends]);
+
+  if (!meId) return null;
 
   return (
     <div className="relative">
       <button
+        type="button"
         onClick={() => setOpen(o => !o)}
-        className="relative grid h-9 w-9 place-items-center rounded-full hover:bg-accent"
+        className="relative grid h-11 w-11 place-items-center rounded-full hover:bg-accent"
         aria-label="Notifications"
         title="Notifications"
       >
@@ -83,12 +155,16 @@ export function FeedNotifications({ meId, profiles }: { meId: string; profiles: 
       </button>
       {open && (
         <>
-          <button className="fixed inset-0 z-30" aria-hidden onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-11 z-40 w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
-            <div className="flex items-center justify-between border-b border-border px-3 py-2">
+          <button type="button" className="fixed inset-0 z-30" aria-hidden onClick={() => setOpen(false)} />
+          <div className="absolute right-0 top-12 z-40 w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
+            <div className="flex min-h-11 items-center justify-between border-b border-border px-3 py-2">
               <div className="text-sm font-bold">Notifications</div>
               {unread > 0 && (
-                <button onClick={markAllRead} className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold text-primary hover:bg-primary/10">
+                <button
+                  type="button"
+                  onClick={() => void markAllRead()}
+                  className="inline-flex min-h-11 items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold text-primary hover:bg-primary/10"
+                >
                   <Check className="h-3 w-3" /> Mark all read
                 </button>
               )}
@@ -96,29 +172,9 @@ export function FeedNotifications({ meId, profiles }: { meId: string; profiles: 
             <div className="max-h-[60vh] overflow-y-auto">
               {items.length === 0 ? (
                 <p className="px-3 py-8 text-center text-xs text-muted-foreground">No notifications yet.</p>
-              ) : items.map(n => {
-                const actor = n.actor_id ? profiles[n.actor_id] : null;
-                return (
-                  <button
-                    key={n.id}
-                    onClick={() => markOne(n.id)}
-                    className={`flex w-full items-start gap-2 border-b border-border/40 px-3 py-2 text-left text-sm hover:bg-accent ${!n.read ? "bg-primary/5" : ""}`}
-                  >
-                    {actor ? <Avatar user={actor} size={32} /> : <div className="h-8 w-8 rounded-full bg-muted" />}
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate">
-                        <span className="font-semibold">{actor?.name ?? "Someone"}</span>{" "}
-                        <span className="text-muted-foreground">{KIND_LABELS[n.kind] ?? n.kind}</span>
-                      </div>
-                      {n.payload?.text && (
-                        <div className="truncate text-xs text-muted-foreground">{n.payload.text}</div>
-                      )}
-                      <div className="mt-0.5 text-[10px] text-muted-foreground">{timeAgo(n.created_at)} ago</div>
-                    </div>
-                    {!n.read && <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-primary" />}
-                  </button>
-                );
-              })}
+              ) : items.map(n => (
+                <NotificationRow key={n.id} n={n} profiles={profiles} onActivate={onActivate} compact />
+              ))}
             </div>
           </div>
         </>

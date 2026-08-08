@@ -1,14 +1,31 @@
 import { createFileRoute, Link, notFound, redirect } from "@tanstack/react-router";
+import { useServerFn } from "@tanstack/react-start";
+import { useQuery } from "@tanstack/react-query";
 import { getPublishedPage } from "@/lib/pages.functions";
 import { getCommunityBySlug } from "@/lib/community.functions";
 import { isReservedSlug } from "@/lib/reserved-routes";
 import { isNavigableSlug } from "@/lib/route-slug";
+import {
+  customPageQueryKey,
+  publishedPageMatchesSlug,
+  type PublishedCustomPage,
+} from "@/lib/fetch-published-page";
 
 import { sanitizeHtml } from "@/lib/pages-io";
 import { injectHeadingIds } from "@/lib/heading-ids";
+import { resolvePublicCmsH1 } from "@/lib/pages-cms/public-page-ssr";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ArrowLeft, Eye } from "lucide-react";
+import {
+  loadDynamicRouteSeo,
+  headFromRouteSeo,
+  buildCmsPageSeoVars,
+  buildCmsFallbackJsonLd,
+  loadSeoSiteContext,
+} from "@/lib/seo";
+
+type PublicCmsPage = PublishedCustomPage & { publicHtml?: string };
 
 function redirectReservedSlug(slug: string) {
   const key = slug.toLowerCase();
@@ -49,76 +66,129 @@ function PublicPageError({ reset }: { error: Error; reset: () => void }) {
   );
 }
 
+function PublicPageLoading() {
+  return (
+    <div className="grid min-h-screen place-items-center bg-background px-4 text-foreground">
+      <p className="text-sm text-muted-foreground">Loading page…</p>
+    </div>
+  );
+}
+
 export const Route = createFileRoute("/$slug")({
+  staleTime: 0,
   loader: async ({ params }) => {
-    if (!isNavigableSlug(params.slug)) throw notFound();
-    // Reserved slugs should never reach a published page; bail early.
-    if (isReservedSlug(params.slug)) redirectReservedSlug(params.slug);
-    // Vanity resolver: community slugs take priority over custom pages.
-    const community = await getCommunityBySlug({ data: { slug: params.slug } });
+    const slug = params.slug;
+    if (!isNavigableSlug(slug)) throw notFound();
+    if (isReservedSlug(slug)) redirectReservedSlug(slug);
+    const community = await getCommunityBySlug({ data: { slug } });
     if (community) {
-      throw redirect({ to: "/community/$slug", params: { slug: params.slug }, replace: true });
+      throw redirect({ to: "/community/$slug", params: { slug }, replace: true });
     }
-    const page = await getPublishedPage({ data: { slug: params.slug } });
+    const page = await getPublishedPage({ data: { slug } });
     if (!page) throw notFound();
-    return { page };
+    if (page.redirectedFrom) {
+      throw redirect({
+        to: "/$slug",
+        params: { slug: page.slug },
+        replace: true,
+        statusCode: 301,
+      });
+    }
+    const { origin, siteName } = await loadSeoSiteContext();
+    const url = `${origin}/${page.slug}`;
+    const title = page.meta_title || page.title;
+    const desc = page.meta_description || page.excerpt || `${page.title} on our community.`;
+    const ogImage = page.og_image || undefined;
+    const keywords = page.meta_keywords || (page.tags?.length ? page.tags.join(", ") : "");
+    const robots = [page.noindex ? "noindex" : "index", page.nofollow ? "nofollow" : "follow"].join(", ");
+    const seoData = await loadDynamicRouteSeo({
+      templatePath: "/$slug",
+      instancePath: `/${page.slug}`,
+      vars: buildCmsPageSeoVars({
+        page: page as unknown as Record<string, unknown>,
+        slug: page.slug,
+        siteName,
+        origin,
+      }),
+      entityOverride: {
+        title: page.meta_title || undefined,
+        description: page.meta_description || undefined,
+        keywords: keywords || undefined,
+        canonical: page.canonical_url || undefined,
+        ogTitle: page.og_title || undefined,
+        ogDescription: page.og_description || undefined,
+        ogImage: page.og_image || undefined,
+        noindex: !!page.noindex,
+        nofollow: !!page.nofollow,
+        robots,
+      },
+      fallback: {
+        title,
+        description: desc,
+        keywords: keywords || undefined,
+        ogTitle: page.og_title || title,
+        ogDescription: page.og_description || desc,
+        ogImage,
+        twitterImage: ogImage,
+        canonical: page.canonical_url || url,
+        robots,
+        noindex: !!page.noindex,
+        nofollow: !!page.nofollow,
+      },
+      fallbackJsonLd: buildCmsFallbackJsonLd({
+        title: page.title,
+        description: desc,
+        url: page.canonical_url || url,
+        publishedAt: page.published_at,
+        image: ogImage,
+      }),
+    });
+    return { page, slug, seoData };
   },
 
-  head: ({ loaderData, params }) => {
-    const p = loaderData?.page;
-    if (!p) return {};
-    const url = `https://holo-chat-quest.lovable.app/${params.slug}`;
-    const title = p.meta_title || p.title;
-    const desc = p.meta_description || p.excerpt || `${p.title} on our community.`;
-    const robots = [p.noindex ? "noindex" : "index", p.nofollow ? "nofollow" : "follow"].join(", ");
-    const ogImage = p.og_image || undefined;
-    const meta: Array<Record<string, string>> = [
-      { title },
-      { name: "description", content: desc },
-      { name: "robots", content: robots },
-      { property: "og:title", content: p.og_title || title },
-      { property: "og:description", content: p.og_description || desc },
-      { property: "og:type", content: "article" },
-      { property: "og:url", content: url },
-    ];
-    const keywords = p.meta_keywords || (p.tags?.length ? p.tags.join(", ") : "");
-    if (keywords) meta.push({ name: "keywords", content: keywords });
-    if (ogImage) {
-      meta.push({ property: "og:image", content: ogImage });
-      meta.push({ name: "twitter:image", content: ogImage });
-    }
-    return {
-      meta,
-      links: [{ rel: "canonical", href: p.canonical_url || url }],
-      scripts: [{
-        type: "application/ld+json",
-        children: JSON.stringify({
-          "@context": "https://schema.org",
-          "@type": "Article",
-          headline: p.title,
-          description: desc,
-          image: ogImage,
-          datePublished: p.published_at,
-          url,
-          breadcrumb: {
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "Home", item: "https://holo-chat-quest.lovable.app/" },
-              { "@type": "ListItem", position: 2, name: p.title, item: url },
-            ],
-          },
-        }),
-      }],
-    };
-  },
+  head: ({ loaderData }) => headFromRouteSeo(loaderData?.seoData),
   notFoundComponent: PublicPageNotFound,
   errorComponent: PublicPageError,
+  // Do NOT set pendingComponent here: it wraps the match in Suspense and caused
+  // crawlers to receive only the "Loading page…" fallback in the initial HTML
+  // (H1/body lived only in dehydrated JSON). Client navigations still wait on the loader.
   component: PublicPage,
 });
 
 function PublicPage() {
-  const { page } = Route.useLoaderData();
-  const safeHtml = sanitizeHtml(injectHeadingIds(page.content));
+  const { slug } = Route.useParams();
+  const loaderData = Route.useLoaderData();
+  const fetchPage = useServerFn(getPublishedPage);
+
+  const loaderPage = loaderData.page as PublicCmsPage;
+  const slugMatchesLoader = publishedPageMatchesSlug(loaderPage, slug);
+
+  const pageQuery = useQuery({
+    queryKey: customPageQueryKey(slug),
+    queryFn: () => fetchPage({ data: { slug } }),
+    initialData: slugMatchesLoader ? loaderPage : undefined,
+    // Prefer stable loader HTML for SSR/crawlers; background freshness via invalidate.
+    staleTime: 60_000,
+    gcTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  // Mirror poetry.$slug: always prefer matching loader data so SSR emits H1 + body.
+  const page =
+    (pageQuery.data && publishedPageMatchesSlug(pageQuery.data, slug)
+      ? (pageQuery.data as PublicCmsPage)
+      : null) ?? (slugMatchesLoader ? loaderPage : null);
+
+  if (!page) {
+    return <PublicPageLoading />;
+  }
+
+  return <PublicPageView key={`${page.id}:${page.slug}`} page={page} />;
+}
+
+function PublicPageView({ page }: { page: PublicCmsPage }) {
+  const rawHtml = page.publicHtml ?? page.content;
+  const safeHtml = sanitizeHtml(injectHeadingIds(rawHtml));
 
   const layout = (page.layout ?? "boxed") as "full" | "boxed";
   const leftSidebar = (page.sidebar_left ?? "none") as "none" | "ads" | "feed";
@@ -165,14 +235,16 @@ function PublicPage() {
               <span className="mx-1">/</span>
               <span>{page.title}</span>
             </nav>
-            <h1 className="text-3xl font-bold tracking-tight">{page.title}</h1>
+            <h1 className="text-2xl font-bold tracking-tight sm:text-3xl lg:text-4xl">
+              {resolvePublicCmsH1(page)}
+            </h1>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
               {(page.tags ?? []).map((t: string) => <Badge key={t} variant="secondary" className="text-[10px]">#{t}</Badge>)}
             </div>
             {page.excerpt && <p className="mt-3 text-sm text-muted-foreground">{page.excerpt}</p>}
 
             <div
-              className="prose prose-sm dark:prose-invert mt-6 max-w-none"
+              className="custom-page-content prose prose-sm dark:prose-invert mt-6 max-w-none"
               dangerouslySetInnerHTML={{ __html: safeHtml }}
             />
           </article>

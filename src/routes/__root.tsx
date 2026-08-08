@@ -13,6 +13,8 @@ import { AuthProvider, useAuth } from "@/lib/auth-store";
 import { AuthGateProvider } from "@/lib/auth-gate";
 import { ChatProvider } from "@/lib/chat-store";
 import { FeedPrefsProvider } from "@/lib/feed-prefs";
+import { SocialGraphProvider } from "@/lib/use-social-graph";
+import { NotificationsProvider } from "@/lib/use-notifications";
 import { IgnoreProvider } from "@/lib/ignore-store";
 import { AppSettingsProvider } from "@/lib/app-settings";
 import { SubscriptionGate } from "@/components/subscription/SubscriptionGate";
@@ -30,7 +32,6 @@ import { HeadFootScripts } from "@/components/HeadFootScripts";
 import { AdsAutoLoader } from "@/components/AdSlot";
 import { BroadcasterAnnouncementsRunner } from "@/components/broadcaster/BroadcasterAnnouncements";
 import { TrioInvitesListener } from "@/components/chat/TrioInvitesListener";
-import { CompleteProfileModal } from "@/components/auth/CompleteProfileModal";
 import { LicenseGuard } from "@/components/LicenseGuard";
 import { useHomePageMode } from "@/lib/use-home-page-mode";
 import "@/i18n";
@@ -39,6 +40,7 @@ import { DynamicBrandHead } from "@/components/DynamicBrandHead";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { GlobalErrorMonitoring } from "@/components/GlobalErrorMonitoring";
 import { logger } from "@/lib/logger";
+import { isPublicCmsSlugPath } from "@/lib/route-slug";
 
 import appCss from "../styles.css?url";
 
@@ -214,6 +216,7 @@ function isReadOnlyPublicAppPath(pathname: string) {
 }
 
 function isPublicPath(pathname: string) {
+  if (isPublicCmsSlugPath(pathname)) return true;
   if (isReadOnlyPublicAppPath(pathname)) return true;
   if (PUBLIC_EXACT.has(pathname)) return true;
   return PUBLIC_PATH_PREFIXES.some((p) => pathname.startsWith(p));
@@ -241,12 +244,20 @@ function AuthenticatedHooks({ userId }: { userId: string }) {
 }
 
 function AuthGate() {
-  const { user, ready } = useAuth();
+  const { user, ready, loggingOut } = useAuth();
   const location = useLocation();
   const path = location.pathname;
   const hasStoredSession = hasStoredAuthSession();
   const { mode: homeMode, ready: homeReady } = useHomePageMode();
   const landingPath = homeMode === "hero" ? "/heropage" : "/welcome";
+
+  if (loggingOut) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-background px-4 text-center text-muted-foreground">
+        <p>Signing out…</p>
+      </div>
+    );
+  }
 
   if (!user && isPublicPath(path)) {
     return <PublicOutlet readOnlyApp={isReadOnlyPublicAppPath(path)} />;
@@ -291,20 +302,21 @@ function AuthGate() {
   }
 
   // Authenticated users shouldn't sit on the public landing or login pages —
-  // send them to the app home (chatroom/feed) automatically after sign in.
+  // send them to chatrooms after sign in (Yaarzo default home).
   if (path === "/welcome" || path === "/heropage" || path === "/login") {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/chatroom" replace />;
   }
 
 
   return (
     <ChatProvider username={user.username} authUserId={user.id} isGuest={user.isGuest}>
+      <SocialGraphProvider>
+      <NotificationsProvider>
       <FeedPrefsProvider>
         <IgnoreProvider>
           <AuthenticatedHooks userId={user.id} />
           <BroadcasterAnnouncementsRunner />
           <TrioInvitesListener />
-          <CompleteProfileModal />
           <HeadFootScripts />
           <AdsAutoLoader />
           <SessionConflictBanner />
@@ -316,6 +328,8 @@ function AuthGate() {
           <RealtimeDebugOverlay />
         </IgnoreProvider>
       </FeedPrefsProvider>
+      </NotificationsProvider>
+      </SocialGraphProvider>
     </ChatProvider>
   );
 }
@@ -334,9 +348,13 @@ function PublicOutlet({ readOnlyApp }: { readOnlyApp: boolean }) {
   if (!readOnlyApp) return content;
   return (
     <ChatProvider username="__public__" authUserId={null} isGuest>
+      <SocialGraphProvider>
+      <NotificationsProvider>
       <FeedPrefsProvider>
         <IgnoreProvider>{content}</IgnoreProvider>
       </FeedPrefsProvider>
+      </NotificationsProvider>
+      </SocialGraphProvider>
     </ChatProvider>
   );
 }

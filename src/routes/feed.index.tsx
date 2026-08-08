@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { ArrowLeft, Home, Users, Sparkles, Flame, Clock, UserCircle, Settings, MessageCircle, Bookmark, Bell, Newspaper, Trophy, Award, Gift, Coins, Film, FileText, Users2, CirclePlus, Plus, Menu, X, UserPlus, Compass, Sun, Moon, Shield, LogOut, Radio, PenLine, Crown, Bug, MessageSquare, Globe } from "lucide-react";
+import { ArrowLeft, Home, Users, Sparkles, Flame, Clock, UserCircle, Settings, MessageCircle, Bookmark, Bell, Newspaper, Trophy, Award, Gift, Coins, Film, FileText, Users2, CirclePlus, Plus, Menu, X, UserPlus, Compass, Sun, Moon, Shield, LogOut, Radio, PenLine, Crown, Bug, MessageSquare, Globe, Search } from "lucide-react";
 import { useMehfilSettings } from "@/lib/use-mehfil-label";
 import { useAppSettings } from "@/lib/app-settings";
 import { useThemeMode } from "@/lib/use-theme-mode";
@@ -16,7 +16,8 @@ import { resolveDmTargetId } from "@/lib/dm-utils";
 import { RouteErrorBoundary } from "@/components/AppErrorBoundary";
 import { ChatErrorBoundary } from "@/components/ChatErrorBoundary";
 import { useRemoteProfiles } from "@/lib/use-remote-profiles";
-import { useFeedPrefs } from "@/lib/feed-prefs";
+import { useFeedPrefs, getFeedFetchMode, getEffectiveFeedSort, type FeedFetchMode } from "@/lib/feed-prefs";
+import { useSocialGraph } from "@/lib/use-social-graph";
 import { useSavedPosts } from "@/lib/use-saved-posts";
 import { Composer } from "@/components/feed/Composer";
 import { StoryTray } from "@/components/feed/StoryTray";
@@ -39,23 +40,32 @@ import { ModuleDiscoveryWidget } from "@/components/feed/ModuleDiscoveryWidget";
 import { mergeDiscoveryWidgetsConfig } from "@/lib/discovery-widgets-config";
 import { BirthdaysWidget } from "@/components/feed/BirthdaysWidget";
 import { MissionsPanel } from "@/components/feed/MissionsPanel";
-import { FeedNotifications } from "@/components/feed/FeedNotifications";
+import { FeedNotifications, FeedNotificationPanel } from "@/components/feed/FeedNotifications";
 import { Avatar } from "@/components/chat/Avatar";
-import type { FeedPost, FeedFriendship } from "@/lib/feed-types";
+import type { FeedPost } from "@/lib/feed-types";
+import { useServerFn } from "@tanstack/react-start";
+import { useQuery } from "@tanstack/react-query";
+import { getDiscoveryPrefs } from "@/lib/discovery/functions";
+import { resolveDiscoveryCountry } from "@/lib/discovery/country";
+import { parseStoredContentScope } from "@/lib/discovery/content-scope";
+import { buildPersonalizationLabel } from "@/lib/discovery/discovery-label";
+import { mergeExperienceFromConfig } from "@/lib/discovery/discovery-draft";
+import { rankFeedPosts } from "@/lib/discovery/rank-content";
+import { isModuleRolloutEnabled, resolveEffectiveDiscoveryPrefs, shouldShowPersonalizationLabel } from "@/lib/discovery/rollout";
 import { pingDailyStreak } from "@/lib/gamification.functions";
 import { BrandMark, BrandText } from "@/components/BrandMark";
-import { PostSkeleton, WidgetSkeleton, RewardsWidgetSkeleton } from "@/components/feed/FeedSkeletons";
+import { PostSkeleton, LoadMoreSkeleton, WidgetSkeleton, RewardsWidgetSkeleton } from "@/components/feed/FeedSkeletons";
 import { BroadcasterTicker } from "@/components/broadcaster/BroadcasterAnnouncements";
 import { FeedThemeStore } from "@/components/feed/FeedThemeStore";
 import { useActiveFeedTheme, activateFeedTheme, type FeedThemeKey } from "@/lib/feed-themes";
 import { feedVariantFor } from "@/lib/theme-variants";
 import { OrkutFeedLayout } from "@/components/feed/OrkutFeedLayout";
 import { useAuthGate } from "@/lib/auth-gate";
-import { useServerFn } from "@tanstack/react-start";
 import { universalSearch, type UniversalSearchResults } from "@/lib/universal-search.functions";
-import { Heart, Eye, Swords, TrendingUp } from "lucide-react";
+import { Heart, Eye, Swords, TrendingUp, AlertCircle, RefreshCw } from "lucide-react";
 
 import { Palette } from "lucide-react";
+import { loadRouteSeo, headFromRouteSeo } from "@/lib/seo";
 
 // Lazy-loaded panels — only fetched when the user navigates to them, keeping
 // the initial feed bundle small for faster first paint.
@@ -75,15 +85,86 @@ const PanelFallback = () => (
   <div className="p-6 text-center text-sm text-muted-foreground">Loading…</div>
 );
 
+const FEED_PAGE_SIZE = 20;
+
+type FeedCursor =
+  | { mode: "chronological"; created_at: string; id: string }
+  | { mode: "trending"; trending_score: number; created_at: string; id: string };
+
+function cursorFromPost(post: FeedPost, mode: FeedFetchMode): FeedCursor {
+  if (mode === "trending") {
+    return {
+      mode: "trending",
+      trending_score: post.trending_score ?? 0,
+      created_at: post.created_at,
+      id: post.id,
+    };
+  }
+  return { mode: "chronological", created_at: post.created_at, id: post.id };
+}
+
+function mergePostsById(prev: FeedPost[], incoming: FeedPost[]): FeedPost[] {
+  if (incoming.length === 0) return prev;
+  const seen = new Set(prev.map((p) => p.id));
+  const next = [...prev];
+  for (const p of incoming) {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      next.push(p);
+    }
+  }
+  return next;
+}
+
+/** Replace the first page on refresh while keeping older loaded pages, deduped by id. */
+function reconcileFirstPage(prev: FeedPost[], firstPage: FeedPost[]): FeedPost[] {
+  const firstIds = new Set(firstPage.map((p) => p.id));
+  const older = prev.filter((p) => !firstIds.has(p.id));
+  return [...firstPage, ...older];
+}
+
+function applyFeedCursor(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  query: any,
+  cursor: FeedCursor,
+) {
+  if (cursor.mode === "trending") {
+    const ts = cursor.trending_score;
+    const ca = cursor.created_at;
+    const id = cursor.id;
+    return query.or(
+      `trending_score.lt.${ts},and(trending_score.eq.${ts},created_at.lt.${ca}),and(trending_score.eq.${ts},created_at.eq.${ca},id.lt.${id})`,
+    );
+  }
+  const ca = cursor.created_at;
+  const id = cursor.id;
+  return query.or(`created_at.lt.${ca},and(created_at.eq.${ca},id.lt.${id})`);
+}
+
+async function fetchFeedPage(
+  mode: FeedFetchMode,
+  cursor: FeedCursor | null,
+  limit: number,
+): Promise<{ posts: FeedPost[]; error: string | null }> {
+  let q = postsSafe().select("*").is("community_id", null);
+  if (mode === "trending") {
+    q = q
+      .order("trending_score", { ascending: false })
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false });
+    if (cursor?.mode === "trending") q = applyFeedCursor(q, cursor);
+  } else {
+    q = q.order("created_at", { ascending: false }).order("id", { ascending: false });
+    if (cursor?.mode === "chronological") q = applyFeedCursor(q, cursor);
+  }
+  const { data, error } = await q.limit(limit);
+  if (error) return { posts: [], error: error.message };
+  return { posts: ((data ?? []) as Partial<FeedPost>[]).map(normalizePost), error: null };
+}
+
 export const Route = createFileRoute("/feed/")({
-  head: () => ({
-    meta: [
-      { title: "Feed" },
-      { name: "description", content: "Share posts, react, comment, and connect with friends ." },
-      { property: "og:title", content: "Feed" },
-      { property: "og:description", content: "Lightweight social feed for the community." },
-    ],
-  }),
+  loader: () => loadRouteSeo("/feed", "Feed", "Share posts, react, comment, and connect with friends."),
+  head: ({ loaderData }) => headFromRouteSeo(loaderData),
   component: () => (
     <RouteErrorBoundary section="Feed" featureStore="feed-prefs">
       <FeedPage />
@@ -137,16 +218,23 @@ function FeedPage() {
   const [view, setView] = useState<View>(initial.view);
   const [profileUsername, setProfileUsername] = useState<string>(initial.username);
   const [posts, setPosts] = useState<FeedPost[]>([]);
-  const [friendIds, setFriendIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [dmOpenKey, setDmOpenKey] = useState(0);
   const [defaultTabApplied, setDefaultTabApplied] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
   const [exploreKey, setExploreKey] = useState(0);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [searchHighlight, setSearchHighlight] = useState(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const loadingMoreRef = useRef(false);
+  const cursorRef = useRef<FeedCursor | null>(null);
+  const fetchModeRef = useRef<FeedFetchMode>("chronological");
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const navigate = useNavigate();
   const mehfilSettings = useMehfilSettings();
   const mehfilLabel = mehfilSettings.module_name || "Poetry Hub";
@@ -158,10 +246,29 @@ function FeedPage() {
     [appSettings.raw],
   );
 
+  const meId = user?.id ?? "";
+  const { friendIds } = useSocialGraph();
+
   // Universal Platform Search — extends the header search with debounced
   // server results for Poems, Poetry Battles, Categories, and Hall of Fame.
   // The existing local user/hashtag suggestions remain untouched.
   const runUniversalSearch = useServerFn(universalSearch);
+  const fetchDiscoveryPrefs = useServerFn(getDiscoveryPrefs);
+  const discoveryPrefsQ = useQuery({
+    queryKey: ["discovery-prefs"],
+    queryFn: () => fetchDiscoveryPrefs(),
+    enabled: Boolean(meId),
+    staleTime: 120_000,
+  });
+  const feedPersonalizationLabel = useMemo(() => {
+    const cfg = discoveryPrefsQ.data?.config;
+    if (!cfg || !shouldShowPersonalizationLabel(cfg)) return null;
+    const exp = mergeExperienceFromConfig(cfg);
+    return buildPersonalizationLabel(discoveryPrefsQ.data?.prefs ?? null, {
+      primaryOptions: exp?.primaryOptions,
+      nestedOptions: exp?.nestedOptions,
+    });
+  }, [discoveryPrefsQ.data]);
   const [remoteResults, setRemoteResults] = useState<UniversalSearchResults | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
   useEffect(() => {
@@ -191,8 +298,6 @@ function FeedPage() {
 
 
 
-  const meId = user?.id ?? "";
-
   function setTab(next: Tab) {
     setTabState(next);
   }
@@ -210,54 +315,116 @@ function FeedPage() {
     void pingDailyStreak().catch((e: unknown) => console.error("streak ping failed", e));
   }, [meId]);
 
-  // Load friendships
-  useEffect(() => {
-    if (!meId) return;
-    async function loadF() {
-      const { data } = await supabase
-        .from("friendships")
-        .select("*")
-        .eq("status", "accepted")
-        .or(`sender_id.eq.${meId},receiver_id.eq.${meId}`);
-      const ids = new Set<string>();
-      ((data ?? []) as FeedFriendship[]).forEach((f) => {
-        ids.add(f.sender_id === meId ? f.receiver_id : f.sender_id);
-      });
-      setFriendIds(ids);
-    }
-    loadF();
-    const ch = supabase.channel(`feed-fr-${meId}`).on("postgres_changes", { event: "*", schema: "public", table: "friendships" }, () => loadF()).subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [meId]);
+  const fetchMode = useMemo(
+    () => getFeedFetchMode(tab, prefs.sortOverride),
+    [tab, prefs.sortOverride],
+  );
 
-  // Load posts
-  async function loadPosts() {
+  function updateCursorFromPosts(list: FeedPost[], mode: FeedFetchMode) {
+    if (list.length === 0) {
+      cursorRef.current = null;
+      return;
+    }
+    cursorRef.current = cursorFromPost(list[list.length - 1], mode);
+  }
+
+  async function loadFirstPage() {
     setLoading(true);
-    // Global feed: platform-wide posts only. Community-scoped posts stay
-    // exclusive to their community feed.
-    const { data } = await postsSafe()
-      .select("*")
-      .is("community_id", null)
-      .order("created_at", { ascending: false })
-      .limit(50);
-    setPosts(((data ?? []) as Partial<FeedPost>[]).map(normalizePost));
+    setFetchError(null);
+    setHasMore(true);
+    cursorRef.current = null;
+    fetchModeRef.current = fetchMode;
+    const { posts: page, error } = await fetchFeedPage(fetchMode, null, FEED_PAGE_SIZE);
+    if (error) {
+      setFetchError(error);
+      setPosts([]);
+      setHasMore(false);
+      cursorRef.current = null;
+    } else {
+      setPosts(page);
+      setHasMore(page.length >= FEED_PAGE_SIZE);
+      updateCursorFromPosts(page, fetchMode);
+    }
     setLoading(false);
   }
 
+  async function loadMorePosts() {
+    if (loadingMoreRef.current || !hasMore || loading || fetchError) return;
+    if (tab === "saved" || tab === "notifications") return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    const mode = fetchModeRef.current;
+    const { posts: page, error } = await fetchFeedPage(mode, cursorRef.current, FEED_PAGE_SIZE);
+    if (error) {
+      setFetchError(error);
+    } else if (page.length === 0) {
+      setHasMore(false);
+    } else {
+      setPosts((prev) => {
+        const merged = mergePostsById(prev, page);
+        updateCursorFromPosts(merged, mode);
+        return merged;
+      });
+      setHasMore(page.length >= FEED_PAGE_SIZE);
+    }
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+  }
+
+  async function refreshFeed() {
+    const mode = getFeedFetchMode(tab, prefs.sortOverride);
+    fetchModeRef.current = mode;
+    const { posts: page, error } = await fetchFeedPage(mode, null, FEED_PAGE_SIZE);
+    if (error) {
+      setFetchError(error);
+      return;
+    }
+    setFetchError(null);
+    setPosts((prev) => {
+      const merged = reconcileFirstPage(prev, page);
+      updateCursorFromPosts(merged, mode);
+      return merged;
+    });
+    setHasMore(page.length >= FEED_PAGE_SIZE);
+  }
+
+  // Initial load + refetch when fetch order changes (e.g. Trending ↔ Latest).
   useEffect(() => {
-    loadPosts();
+    void loadFirstPage();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meId, fetchMode]);
+
+  useEffect(() => {
+    const el = loadMoreSentinelRef.current;
+    if (!el || tab === "saved" || tab === "notifications") return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) void loadMorePosts();
+      },
+      { rootMargin: "240px 0px" },
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, hasMore, loading, loadingMore, fetchError]);
+
+  useEffect(() => {
     const ch = supabase.channel("feed-posts")
       .on("postgres_changes", { event: "*", schema: "public", table: "posts" }, (payload) => {
-        // Skip any post scoped to a community — global feed is platform-wide only.
         const row = (payload.new ?? payload.old) as Partial<FeedPost> & { community_id?: string | null };
         if (row && row.community_id) return;
-        if (payload.eventType === "INSERT") setPosts((p) => [normalizePost(payload.new as Partial<FeedPost>), ...p]);
-        else if (payload.eventType === "DELETE") setPosts((p) => p.filter((x) => x.id !== (payload.old as FeedPost).id));
-        else if (payload.eventType === "UPDATE") setPosts((p) => p.map((x) => x.id === (payload.new as FeedPost).id ? normalizePost(payload.new as Partial<FeedPost>) : x));
+        if (payload.eventType === "INSERT") {
+          const next = normalizePost(payload.new as Partial<FeedPost>);
+          setPosts((p) => (p.some((x) => x.id === next.id) ? p : [next, ...p]));
+        } else if (payload.eventType === "DELETE") {
+          setPosts((p) => p.filter((x) => x.id !== (payload.old as FeedPost).id));
+        } else if (payload.eventType === "UPDATE") {
+          const next = normalizePost(payload.new as Partial<FeedPost>);
+          setPosts((p) => p.map((x) => (x.id === next.id ? next : x)));
+        }
       }).subscribe();
     return () => { supabase.removeChannel(ch); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meId]);
+  }, []);
 
   const filtered = useMemo(() => {
     let list = [...posts];
@@ -280,24 +447,48 @@ function FeedPage() {
     }
 
     // Sort: explicit override wins over tab-driven sort
-    const effective = prefs.sortOverride !== "smart" ? prefs.sortOverride : tab;
-    if (effective === "trending" || tab === "trending") {
-      list.sort((a, b) => {
-        const sa = a.reaction_count * 2 + a.comment_count * 3;
-        const sb = b.reaction_count * 2 + b.comment_count * 3;
-        return sb - sa;
-      });
-    } else if (effective === "latest" || tab === "latest") {
+    const effective = getEffectiveFeedSort(tab, prefs.sortOverride);
+    if (effective === "latest") {
       list.sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at));
-    } else if (tab === "friends") {
+    } else if (effective === "friends") {
       list = list.filter((p) => friendIds.has(p.owner_id) || p.owner_id === meId);
-    } else {
+      list.sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at));
+    } else if (effective === "trending") {
+      // Already ordered by `trending_score` from the DB fetch; tie-break for safety.
       list.sort((a, b) => {
-        const af = friendIds.has(a.owner_id) ? 1 : 0;
-        const bf = friendIds.has(b.owner_id) ? 1 : 0;
-        if (af !== bf) return bf - af;
+        const scoreDiff = (b.trending_score ?? 0) - (a.trending_score ?? 0);
+        if (scoreDiff !== 0) return scoreDiff;
         return +new Date(b.created_at) - +new Date(a.created_at);
       });
+    } else {
+      const discoveryCfg = discoveryPrefsQ.data?.config;
+      const discoveryPrefsRaw = discoveryPrefsQ.data?.prefs ?? null;
+      const discoveryPrefs = discoveryCfg ? resolveEffectiveDiscoveryPrefs(discoveryPrefsRaw, discoveryCfg) : discoveryPrefsRaw;
+      if (tab === "foryou" && discoveryCfg && isModuleRolloutEnabled(discoveryCfg, "feed") && discoveryPrefs) {
+        const parsed = parseStoredContentScope(typeof discoveryPrefs.content_scope === "string" ? discoveryPrefs.content_scope : null);
+        const authorCountries = new Map<string, string | null | undefined>();
+        for (const [id, prof] of Object.entries(profiles)) {
+          authorCountries.set(id, prof?.countryCode ?? null);
+        }
+        list = rankFeedPosts(list, {
+          userPrefs: discoveryPrefs,
+          adminConfig: discoveryCfg,
+          discoveryCountry: resolveDiscoveryCountry({
+            discoveryCountryCode: discoveryPrefs.discovery_country_code,
+            adminDefaultCountry: discoveryCfg.defaultCountryCode,
+          }),
+          contentScope: parsed.view,
+          friendIds: [...friendIds],
+          ownUserId: meId,
+        }, authorCountries);
+      } else {
+        list.sort((a, b) => {
+          const af = friendIds.has(a.owner_id) ? 1 : 0;
+          const bf = friendIds.has(b.owner_id) ? 1 : 0;
+          if (af !== bf) return bf - af;
+          return +new Date(b.created_at) - +new Date(a.created_at);
+        });
+      }
     }
     // Search filter (text / #hashtag / @username)
     const q = query.trim().toLowerCase();
@@ -316,7 +507,7 @@ function FeedPage() {
     }
 
     return list;
-  }, [posts, tab, friendIds, meId, prefs.hideMedia, prefs.mutedKeywords, prefs.mutedHashtags, prefs.sortOverride, query, profiles]);
+  }, [posts, tab, friendIds, meId, prefs.hideMedia, prefs.mutedKeywords, prefs.mutedHashtags, prefs.sortOverride, query, profiles, discoveryPrefsQ.data]);
 
   // Autocomplete suggestions for the search bar
   type SearchSuggestion = { kind: "hashtag" | "user"; value: string; label: string; sub?: string };
@@ -404,6 +595,8 @@ function FeedPage() {
     { id: "trending", label: "Trending", icon: Flame },
     { id: "latest", label: "Latest", icon: Clock },
     { id: "friends", label: "Friends", icon: Users },
+    { id: "saved", label: "Saved", icon: Bookmark },
+    { id: "notifications", label: "Alerts", icon: Bell },
   ];
 
   const leftRailRef = useRef<HTMLDivElement | null>(null);
@@ -506,7 +699,7 @@ function FeedPage() {
           posts={filtered}
           friendIds={friendIds}
           loading={loading}
-          onReload={loadPosts}
+          onReload={refreshFeed}
           onOpenThemeStore={() => setThemeStoreOpen(true)}
           onOpenAccount={() => setView("account")}
           onOpenProfile={(uname) => { setProfileUsername(uname); setView("profile"); }}
@@ -576,7 +769,7 @@ function FeedPage() {
             </span>
             <BrandText slot="feed" defaultText="Feed" className="hidden text-[17px] font-bold tracking-tight sm:inline" />
           </Link>
-          <div className="relative mx-auto hidden w-full max-w-md md:block">
+          <div className={`relative mx-auto w-full min-w-0 max-w-md ${mobileSearchOpen ? "flex-1" : "hidden md:block"}`}>
             <div className="flex items-center gap-2 rounded-full bg-muted/60 px-4 py-2 text-sm ring-1 ring-border focus-within:ring-primary/40 transition">
               <span className="text-muted-foreground">🔎</span>
               <input
@@ -806,13 +999,37 @@ function FeedPage() {
             })()}
           </div>
 
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileSearchOpen(o => {
+                  const next = !o;
+                  if (next) {
+                    setSearchOpen(true);
+                    setTimeout(() => searchInputRef.current?.focus(), 50);
+                  } else {
+                    setSearchOpen(false);
+                  }
+                  return next;
+                });
+              }}
+              className="grid h-11 w-11 shrink-0 place-items-center rounded-full hover:bg-accent/30 md:hidden"
+              aria-label={mobileSearchOpen ? "Close search" : "Search feed"}
+              aria-expanded={mobileSearchOpen}
+            >
+              {mobileSearchOpen ? <X className="h-5 w-5" /> : <Search className="h-5 w-5" />}
+            </button>
             {user ? (
               <>
-                <FeedNotifications meId={meId} profiles={profiles} />
+                <FeedNotifications
+                  meId={meId}
+                  profiles={profiles}
+                  onOpenFindFriends={() => setView("findFriends")}
+                />
                 <button
                   onClick={() => setDmOpenKey(k => k + 1)}
-                  className="grid h-9 w-9 place-items-center rounded-full hover:bg-accent/30 transition"
+                  className="grid h-11 w-11 place-items-center rounded-full hover:bg-accent/30 transition"
                   title="Messages"
                   aria-label="Messages"
                 >
@@ -1001,12 +1218,13 @@ function FeedPage() {
               <StoryTray />
               {meId ? (
                 <div className="feed-card mt-4">
-                  <Composer authorId={meId} onPosted={loadPosts} />
+                  <Composer authorId={meId} onPosted={refreshFeed} />
                 </div>
               ) : (
                 <SignInToPostCard />
               )}
 
+              <PullToRefresh onRefresh={refreshFeed}>
               <div className="mt-4 flex gap-1 overflow-x-auto rounded-full feed-card p-1.5 feed-scrollbar-hide">
                 {TABS.map((t) => {
                   const Icon = t.icon;
@@ -1015,15 +1233,19 @@ function FeedPage() {
                     <button
                       key={t.id}
                       onClick={() => setTab(t.id)}
-                      className={`feed-pill-tab flex-1 ${active ? "feed-pill-tab-active" : ""}`}
+                      className={`feed-pill-tab min-h-11 shrink-0 px-3 md:flex-1 md:shrink ${active ? "feed-pill-tab-active" : ""}`}
                     >
-                      <Icon className="h-4 w-4" /> {t.label}
+                      <Icon className="h-4 w-4 shrink-0" /> {t.label}
                     </button>
                   );
                 })}
               </div>
 
-              <div className="mt-4 space-y-4">
+              {tab === "foryou" && feedPersonalizationLabel && (
+                <p className="mt-3 px-1 text-[11px] font-medium text-muted-foreground">{feedPersonalizationLabel}</p>
+              )}
+
+              <div className="mt-4 min-w-0 space-y-4">
                 {tab === "saved" ? (() => {
                   const savedPosts = savedIds
                     .map((id) => posts.find((p) => p.id === id))
@@ -1043,21 +1265,35 @@ function FeedPage() {
                     </div>
                   ));
                 })() : tab === "notifications" ? (
-                  <div className="feed-card p-10 text-center">
-                    <Bell className="mx-auto h-10 w-10 text-muted-foreground/50" />
-                    <p className="mt-3 text-base font-semibold">Notifications</p>
-                    <p className="mt-1 text-sm text-muted-foreground">Tap the bell in the top bar to view your latest activity.</p>
-                  </div>
+                  <FeedNotificationPanel
+                    meId={meId}
+                    profiles={profiles}
+                    onOpenFindFriends={() => setView("findFriends")}
+                  />
                 ) : (<>
                 {loading && Array.from({ length: 3 }).map((_, i) => (
                   <PostSkeleton key={i} />
                 ))}
-                {!loading && filtered.length === 0 && (
+                {!loading && fetchError && (
+                  <div className="feed-card p-8 text-center">
+                    <AlertCircle className="mx-auto h-10 w-10 text-destructive/80" />
+                    <p className="mt-3 text-base font-semibold">Couldn&apos;t load posts</p>
+                    <p className="mt-1 text-sm text-muted-foreground">{fetchError}</p>
+                    <button
+                      type="button"
+                      onClick={() => void loadFirstPage()}
+                      className="mt-4 inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-primary px-6 text-sm font-semibold text-primary-foreground shadow hover:opacity-90 active:scale-[0.98]"
+                    >
+                      <RefreshCw className="h-4 w-4" /> Retry
+                    </button>
+                  </div>
+                )}
+                {!loading && !fetchError && filtered.length === 0 && (
                   <div className="feed-card p-10 text-center">
                     <p className="text-sm text-muted-foreground">No posts yet. Be the first to share something!</p>
                   </div>
                 )}
-                {!loading && filtered.map((post, idx) => (
+                {!loading && !fetchError && filtered.map((post, idx) => (
                   <div key={post.id} className="contents">
                     <div data-feed-post={post.id} className="rounded-3xl transition-shadow outline-none">
                       <PostCard post={post} profiles={profiles} meId={meId} />
@@ -1089,7 +1325,7 @@ function FeedPage() {
                     )}
                   </div>
                 ))}
-                {!loading && filtered.length > 0 && filtered.length <= 2 && (
+                {!loading && !fetchError && filtered.length > 0 && filtered.length <= 2 && (
                   <div className="space-y-4 lg:hidden">
                     <PromotedPostsWidget profiles={profiles} />
                     <SuggestedGroupsWidget />
@@ -1097,8 +1333,27 @@ function FeedPage() {
                     <TrendingCommunitiesWidget />
                   </div>
                 )}
+                {!loading && !fetchError && (
+                  <div className="min-w-0 pt-1">
+                    {loadingMore && <LoadMoreSkeleton />}
+                    {hasMore && !loadingMore && (
+                      <button
+                        type="button"
+                        onClick={() => void loadMorePosts()}
+                        className="flex min-h-11 w-full min-w-0 items-center justify-center rounded-2xl border border-border bg-card px-4 text-sm font-semibold text-foreground transition hover:bg-accent active:scale-[0.99]"
+                      >
+                        Load more
+                      </button>
+                    )}
+                    {!hasMore && filtered.length > 0 && (
+                      <p className="py-3 text-center text-xs text-muted-foreground">You&apos;re all caught up.</p>
+                    )}
+                    <div ref={loadMoreSentinelRef} className="h-1 w-full" aria-hidden />
+                  </div>
+                )}
                 </>)}
               </div>
+              </PullToRefresh>
 
             </>
           )}
@@ -1136,15 +1391,7 @@ function FeedPage() {
         <Link to="/chatroom" className="flex flex-1 flex-col items-center gap-0.5 py-2.5 text-[11px] font-medium text-muted-foreground"><img src={chatroomIcon} alt="Chatrooms" className="h-5 w-5 rounded-full bg-white object-contain p-0.5" /> Rooms</Link>
         <div className="flex flex-1 justify-center">
           <button
-            onClick={() => {
-              setView("feed");
-              setTimeout(() => {
-                const ta = document.querySelector<HTMLTextAreaElement>('textarea[placeholder^="What\u2019s on your mind"], textarea[placeholder^="What\'s on your mind"]');
-                ta?.focus();
-                ta?.click();
-                ta?.scrollIntoView({ behavior: "smooth", block: "center" });
-              }, 50);
-            }}
+            onClick={focusComposer}
             aria-label="Create post"
             className="-mt-6 grid h-14 w-14 place-items-center rounded-full bg-gradient-to-br from-primary to-primary/70 text-primary-foreground shadow-[0_10px_24px_-8px_var(--primary-glow,theme(colors.primary.DEFAULT))] ring-4 ring-background transition-transform active:scale-95"
           >
@@ -1189,13 +1436,7 @@ function FeedPage() {
           { label: "Report a Bug", icon: Bug, color: "from-rose-500 to-red-600", onClick: () => navigate({ to: "/feedback", search: { type: "bug" } as never }) },
         ]}
         extraActions={[
-          { label: "Create Post", icon: Plus, color: "from-primary to-primary/70", onClick: focusComposer },
           { label: "Public Chat", icon: Users, color: "from-sky-500 to-cyan-500", onClick: () => navigate({ to: "/chatroom" }) },
-          { label: "Private Chat", icon: MessageCircle, color: "from-indigo-500 to-violet-500", onClick: () => setDmOpenKey(k => k + 1) },
-          { label: "Hall of Fame", icon: Crown, color: "from-amber-500 to-yellow-500", onClick: () => navigate({ to: "/hall-of-fame" }) },
-          { label: "Communities", icon: Globe, color: "from-emerald-500 to-teal-500", onClick: () => navigate({ to: "/communities" }) },
-          { label: "Feedback", icon: MessageSquare, color: "from-blue-500 to-indigo-500", onClick: () => navigate({ to: "/feedback" }) },
-          { label: "Report a Bug", icon: Bug, color: "from-rose-500 to-red-600", onClick: () => navigate({ to: "/feedback", search: { type: "bug" } as never }) },
         ]}
       />
 
@@ -1383,22 +1624,6 @@ function RailSection({ label, tone }: { label: string; tone: "primary" | "sky" |
   );
 }
 
-function NavLink({ to, icon: Icon, label, active }: { to: string; icon: typeof Home; label: string; active?: boolean }) {
-  return (
-    <Link to={to} className={`flex items-center gap-3 rounded-2xl px-4 py-2.5 text-sm font-medium transition-colors ${active ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-accent hover:text-foreground"}`}>
-      <Icon className="h-4 w-4" /> {label}
-    </Link>
-  );
-}
-
-function MobileNav({ to, params, icon: Icon, label, active }: { to: string; params?: Record<string, string>; icon: typeof Home; label: string; active?: boolean }) {
-  return (
-    <Link to={to} params={params as never} className={`flex flex-1 flex-col items-center gap-0.5 py-2 text-xs ${active ? "text-primary" : "text-muted-foreground"}`}>
-      <Icon className="h-5 w-5" /> {label}
-    </Link>
-  );
-}
-
 type SpeedDialAction = { label: string; icon: typeof Home; color: string; onClick: () => void };
 
 function MobileSpeedDial({ open, onToggle, onClose, actions, extraActions = [] }: { open: boolean; onToggle: () => void; onClose: () => void; actions: SpeedDialAction[]; extraActions?: SpeedDialAction[] }) {
@@ -1438,7 +1663,6 @@ function MobileSpeedDial({ open, onToggle, onClose, actions, extraActions = [] }
 
   return (
     <div className="lg:hidden">
-      {/* Backdrop */}
       {open && (
         <button
           type="button"
@@ -1448,10 +1672,9 @@ function MobileSpeedDial({ open, onToggle, onClose, actions, extraActions = [] }
         />
       )}
 
-      {/* Action sheet */}
       <div
         className={`fixed left-3 z-[58] flex flex-col-reverse items-start gap-2 transition-all duration-200 ${open ? "opacity-100 translate-y-0 pointer-events-auto" : "opacity-0 translate-y-3 pointer-events-none"}`}
-        style={{ bottom: "calc(7.5rem + env(safe-area-inset-bottom))" }}
+        style={{ bottom: "calc(8.75rem + env(safe-area-inset-bottom))" }}
       >
         {showingExtra && (
           <div className="ml-1 mb-1 rounded-full bg-primary/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-primary">Quick Shortcuts</div>
@@ -1474,7 +1697,6 @@ function MobileSpeedDial({ open, onToggle, onClose, actions, extraActions = [] }
         })}
       </div>
 
-      {/* Trigger FAB — tap toggles main menu, long-press opens extra shortcuts */}
       <button
         type="button"
         onClick={handleClick}
@@ -1486,7 +1708,7 @@ function MobileSpeedDial({ open, onToggle, onClose, actions, extraActions = [] }
         aria-label={open ? "Close quick menu" : "Open quick menu (long-press for shortcuts)"}
         aria-expanded={open}
         className={`fixed left-4 z-[60] grid h-12 w-12 place-items-center rounded-full bg-gradient-to-br ${showingExtra ? "from-fuchsia-500 to-violet-500" : "from-primary to-primary/70"} text-primary-foreground shadow-[0_10px_24px_-8px_var(--primary-glow)] ring-4 ring-background transition-all active:scale-90 select-none touch-none`}
-        style={{ bottom: "calc(5.5rem + env(safe-area-inset-bottom))" }}
+        style={{ bottom: "calc(7.25rem + env(safe-area-inset-bottom))" }}
       >
         <span className={`transition-transform duration-200 ${open ? "rotate-90" : ""}`}>
           {open ? <X className="h-5 w-5" strokeWidth={2.5} /> : <Menu className="h-5 w-5" strokeWidth={2.5} />}

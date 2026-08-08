@@ -8,6 +8,23 @@ export interface AdminChannelInput {
   topic?: string;
   kind?: "chat" | "game";
   game?: RoomGameConfig;
+  audienceScope?: "global" | "single_country" | "multi_country" | "private";
+  countryCode?: string | null;
+  allowedCountryCodes?: string[];
+  languageCodes?: string[];
+  interestSlugs?: string[];
+  featured?: boolean;
+  memberCount?: number;
+}
+
+/** Resolved public.chatrooms row — registered in chat-store for Supabase messaging. */
+export interface CommunityRoomInput {
+  id: string;
+  slug: string;
+  name: string;
+  topic?: string;
+  communityId: string;
+  isPublic: boolean;
 }
 
 function normalizeRoomGameConfig(game?: RoomGameConfig): RoomGameConfig | undefined {
@@ -53,12 +70,17 @@ import {
   showDmParticipantError,
   storageKeyForUsername,
 } from "./dm-utils";
+import { markDmConversationRead } from "./dm-read";
 import { removeCorruptedKey } from "./persisted-state-recovery";
 
 export { dmChannelFor } from "./dm-utils";
 
+/** UUID channel ids registered via registerCommunityRoom — use Supabase messages. */
+const dbBackedRemoteChannels = new Set<string>();
+
 function isRemoteChannel(channelId: string, meId: string | null): boolean {
   if (channelId === "lobby" || channelId === "games") return true;
+  if (dbBackedRemoteChannels.has(channelId)) return true;
   return isRemoteDmChannel(channelId, meId);
 }
 function rowToMessage(row: { id: string; channel_id: string; author_id: string; text: string; kind: string | null; attachment: unknown; reply_to_id: string | null; created_at: string }, meAuthUuid: string | null): Message {
@@ -444,12 +466,15 @@ interface Ctx {
   dmPeerReadAt: (channelId: string) => number;
   isDmUnread: (peerId: string) => boolean;
   dmUnreadCount: number;
+  markDmRead: (channelId: string) => Promise<void>;
   staffKick: (targetId: string, channelId: string, targetName: string) => void;
   staffLocalMute: (targetId: string, channelId: string, minutes: number, targetName: string) => void;
   pushSystem: (channelId: string, text: string) => void;
   wipeChannel: (channelId: string) => void;
   deleteRoom: (roomId: string) => void;
   syncAdminChannels: (channels: AdminChannelInput[]) => void;
+  registerCommunityRoom: (room: CommunityRoomInput) => void;
+  leaveCommunityRoom: (roomId: string) => void;
 
 }
 
@@ -613,6 +638,7 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
   const streakChecked = useRef<string | null>(null);
   const { profiles: remoteProfiles } = useRemoteProfiles();
   const seenRemoteMsgIds = useRef<Set<string>>(new Set());
+  const fetchErrorsShown = useRef<Set<string>>(new Set());
   // dmReads[channelId][userId] = epoch ms of last read
   const [dmReads, setDmReads] = useState<Record<string, Record<string, number>>>({});
   // Latest message timestamp per DM channel (for unread badges across reloads)
@@ -832,6 +858,13 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
     };
   }, [authUserId]);
 
+  // Keep remote-channel registry aligned with persisted db-backed rooms.
+  useEffect(() => {
+    for (const [id, room] of Object.entries(state.rooms)) {
+      if (room.dbBacked) dbBackedRemoteChannels.add(id);
+    }
+  }, [state.rooms]);
+
   // Fetch existing remote messages for lobby + the active remote channel
   useEffect(() => {
     if (!authUserId) return;
@@ -842,12 +875,31 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
     }
     (async () => {
       for (const ch of channelsToFetch) {
-        const { data: rows } = await supabase
+        const { data: rows, error } = await supabase
           .from("messages")
           .select("id, channel_id, author_id, text, kind, attachment, reply_to_id, created_at")
           .eq("channel_id", ch)
           .order("created_at", { ascending: false })
           .limit(200);
+        if (error) {
+          console.error("messages fetch failed", ch, error);
+          rtLog("error", "fetch-failed", `${ch}: ${error.message}`);
+          if (!cancelled && !fetchErrorsShown.current.has(ch)) {
+            fetchErrorsShown.current.add(ch);
+            setState(s => {
+              const sys: Message = {
+                id: uid(),
+                channelId: ch,
+                authorId: "bot-gamebot",
+                text: `⚠️ Could not load messages: ${error.message}`,
+                ts: Date.now(),
+                kind: "system",
+              };
+              return { ...s, messages: { ...s.messages, [ch]: [...(s.messages[ch] || []), sys] } };
+            });
+          }
+          continue;
+        }
         const data = rows ? [...rows].reverse() : null;
         if (cancelled || !data) continue;
         setState(s => {
@@ -1009,6 +1061,19 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
     return () => { cancelled = true; };
   }, [authUserId, state.activeChannel]);
 
+  const markDmRead = useCallback(async (channelId: string) => {
+    if (!authUserId || !isRemoteDmChannel(channelId, authUserId)) return;
+    const result = await markDmConversationRead(authUserId, channelId);
+    if (!result) return;
+    const ts = new Date(result.lastReadAt).getTime();
+    setDmReads(prev => {
+      const ch = { ...(prev[channelId] || {}) };
+      if ((ch[authUserId] ?? 0) >= ts) return prev;
+      ch[authUserId] = ts;
+      return { ...prev, [channelId]: ch };
+    });
+  }, [authUserId]);
+
   // Upsert my read marker when I open a DM or new msgs arrive while viewing
   const lastMsgTsRef = useRef<Record<string, number>>({});
   useEffect(() => {
@@ -1020,19 +1085,8 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
     if (lastMsgTsRef.current[channelId] === latest) return;
     lastMsgTsRef.current[channelId] = latest;
     if (typeof document !== "undefined" && document.hidden) return;
-    const nowIso = new Date().toISOString();
-    void supabase
-      .from("dm_reads")
-      .upsert({ user_id: authUserId, channel_id: channelId, last_read_at: nowIso }, { onConflict: "user_id,channel_id" })
-      .then(() => {
-        // Optimistic local update so own "Seen" reflects without waiting realtime
-        setDmReads(prev => {
-          const ch = { ...(prev[channelId] || {}) };
-          ch[authUserId] = Date.now();
-          return { ...prev, [channelId]: ch };
-        });
-      });
-  }, [authUserId, state.activeChannel, state.messages]);
+    void markDmRead(channelId);
+  }, [authUserId, state.activeChannel, state.messages, markDmRead]);
 
 
 
@@ -1496,7 +1550,8 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
       }
       return badged.state;
     });
-  }, [authUserId, isGuest]);
+    void markDmRead(channelId);
+  }, [authUserId, isGuest, markDmRead]);
 
   const closeDM = useCallback((userId: string) => {
     const channelId = dmChannelFor(authUserId, userId);
@@ -1739,11 +1794,48 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
     });
   }, []);
 
+  const registerCommunityRoom = useCallback((room: CommunityRoomInput) => {
+    dbBackedRemoteChannels.add(room.id);
+    setState(s => {
+      const existing = s.rooms[room.id];
+      const nextRoom: Room = {
+        id: room.id,
+        name: room.name,
+        topic: room.topic || room.name,
+        members: existing?.members ?? ["me"],
+        roles: existing?.roles ?? { me: "member" },
+        isPublic: room.isPublic,
+        kind: "chat",
+        slug: room.slug,
+        communityId: room.communityId,
+        dbBacked: true,
+      };
+      const roomOrder = s.roomOrder.includes(room.id) ? s.roomOrder : [...s.roomOrder, room.id];
+      return {
+        ...s,
+        rooms: { ...s.rooms, [room.id]: nextRoom },
+        roomOrder,
+        activeChannel: room.id,
+      };
+    });
+  }, []);
+
+  const leaveCommunityRoom = useCallback((roomId: string) => {
+    dbBackedRemoteChannels.delete(roomId);
+    setState(s => {
+      if (!s.rooms[roomId]?.dbBacked) return s;
+      const { [roomId]: _removed, ...rooms } = s.rooms;
+      const roomOrder = s.roomOrder.filter(id => id !== roomId);
+      const activeChannel =
+        s.activeChannel === roomId ? (roomOrder[0] || "lobby") : s.activeChannel;
+      return { ...s, rooms, roomOrder, activeChannel };
+    });
+  }, []);
 
   const value = useMemo<Ctx>(() => ({
     state, setActive, send, startDM, closeDM, joinRoom, createRoom, updateMe,
     adjustPoints, adjustCoins, addFriend, removeFriend, blockUser, unblockUser,
-    pushSystem, wipeChannel, deleteRoom, syncAdminChannels,
+    pushSystem, wipeChannel, deleteRoom, syncAdminChannels, registerCommunityRoom, leaveCommunityRoom,
 
     isFriend: (id) => (state.me.friends ?? []).includes(id),
     isBlocked: (id) => (state.me.blocked ?? []).includes(id),
@@ -1802,7 +1894,8 @@ function ChatProviderInner({ username, authUserId = null, isGuest = false, child
     })(),
     staffKick,
     staffLocalMute,
-  }), [state, setActive, send, startDM, closeDM, joinRoom, createRoom, updateMe, adjustPoints, adjustCoins, addFriend, removeFriend, blockUser, unblockUser, reset, replyingTo, findMessage, authUserId, dmReads, dmLatestTs, staffKick, staffLocalMute, pushSystem, wipeChannel, deleteRoom, syncAdminChannels]);
+    markDmRead,
+  }), [state, setActive, send, startDM, closeDM, joinRoom, createRoom, updateMe, adjustPoints, adjustCoins, addFriend, removeFriend, blockUser, unblockUser, reset, replyingTo, findMessage, authUserId, dmReads, dmLatestTs, staffKick, staffLocalMute, pushSystem, wipeChannel, deleteRoom, syncAdminChannels, registerCommunityRoom, leaveCommunityRoom, markDmRead]);
 
 
   return <ChatCtx.Provider value={value}>{children}</ChatCtx.Provider>;

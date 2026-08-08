@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import { Crown, Shield, ShieldHalf, MessageCircle, Inbox, Bell, X, UserCog, Users2, UserCheck, VolumeX, Search, Bot, Settings2, Check, Sparkles, Star } from "lucide-react";
 import { useHubBadge } from "./CommunityHub";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -22,18 +22,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { Role, User } from "@/lib/chat-types";
-
-interface FeedNotification {
-  id: string;
-  user_id: string;
-  actor_id: string | null;
-  kind: string;
-  target_type: string | null;
-  target_id: string | null;
-  payload: { text?: string } | null;
-  read: boolean;
-  created_at: string;
-}
+import {
+  useNotifications,
+  navigateForNotification,
+  notificationKindLabel,
+  previewText,
+  timeAgo,
+} from "@/lib/use-notifications";
 
 const ICONS: Record<Role, React.ReactNode> = {
   owner: <Crown className="h-3 w-3 text-warning" />,
@@ -47,40 +42,65 @@ function MemberRow({
   role,
   user,
   muted,
+  isFriend,
+  isOffline,
   onClick,
 }: {
   id: string;
   role: Role;
   user: User;
   muted: boolean;
+  isFriend?: boolean;
+  isOffline?: boolean;
   onClick: () => void;
 }) {
+  const isMobile = useIsMobile();
+  const avatarSize = isMobile ? 32 : 28;
+  const showSubtitle = muted || user.isGuest;
+
   return (
-    <div className="group flex w-full items-center gap-2 rounded-xl px-2 py-1 transition-colors hover:bg-white/5">
+    <div
+      className={`group flex min-h-[44px] w-full items-center gap-0.5 rounded-md px-1 py-0 transition-colors hover:bg-white/5 lg:h-9 lg:min-h-9 lg:max-h-9 lg:gap-1 lg:px-1.5 ${
+        isOffline ? "opacity-60" : ""
+      } ${user.isBot ? "bg-primary/5" : ""}`}
+    >
       <UserMenu userId={user.id} username={user.name}>
-        <div className="relative">
-          <FrameAvatar user={user} size={32} />
+        <div className="relative shrink-0">
+          <FrameAvatar user={user} size={avatarSize} />
+          {!user.isBot && !isOffline && (
+            <span className="absolute -bottom-px -right-px h-1.5 w-1.5 rounded-full border border-card bg-emerald-400" aria-hidden />
+          )}
           {muted && (
             <span
-              title="Muted in lobby"
-              className="absolute -bottom-0.5 -left-0.5 grid h-4 w-4 place-items-center rounded-full bg-destructive text-destructive-foreground shadow"
+              title="Muted in this room"
+              className="absolute -bottom-px -left-px grid h-3 w-3 place-items-center rounded-full bg-destructive text-destructive-foreground shadow"
             >
-              <VolumeX className="h-2.5 w-2.5" />
+              <VolumeX className="h-1.5 w-1.5" />
             </span>
           )}
         </div>
       </UserMenu>
       <UserMenu userId={user.id} username={user.name}>
-        <div className="min-w-0 flex-1 leading-tight">
-          <div className="flex items-center gap-1.5 truncate text-xs font-semibold text-foreground/90 hover:text-primary">
+        <div className={`min-w-0 flex-1 ${showSubtitle ? "leading-tight lg:leading-none" : "leading-none"}`}>
+          <div className="flex items-center gap-0.5 truncate text-[13px] font-semibold text-foreground/90 hover:text-primary lg:gap-1">
             <CosmeticName userId={user.id} name={user.name} />
             <NameAdornments user={user} />
             {ICONS[role]}
-            {muted && <VolumeX className="h-3 w-3 text-destructive" />}
+            {user.isBot && (
+              <span className="rounded bg-primary/15 px-0.5 py-px text-[7px] font-bold uppercase tracking-tight text-primary">
+                Bot
+              </span>
+            )}
+            {isFriend && !user.isBot && (
+              <span className="rounded bg-sky-500/15 px-0.5 py-px text-[7px] font-bold uppercase tracking-tight text-sky-400">
+                Friend
+              </span>
+            )}
+            {muted && <VolumeX className="h-2.5 w-2.5 shrink-0 text-destructive" />}
           </div>
-          {(muted || user.isBot || user.isGuest) && (
-            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <span className="truncate">{muted ? "Muted" : user.isBot ? "Bot" : "Guest"}</span>
+          {showSubtitle && (
+            <div className="truncate text-[8px] leading-none text-muted-foreground lg:hidden">
+              {muted ? "Muted" : "Guest"}
             </div>
           )}
         </div>
@@ -90,11 +110,13 @@ function MemberRow({
         <>
           <StaffActionsMenu targetUserId={user.id} targetName={user.name} isBot={user.isBot} size="xs" />
           <button
+            type="button"
             onClick={onClick}
             title="Send DM"
-            className="shrink-0 rounded-full p-1.5 text-muted-foreground opacity-0 transition-all hover:bg-primary/10 hover:text-primary group-hover:opacity-100"
+            aria-label={`Message ${user.name}`}
+            className="grid min-h-11 min-w-11 shrink-0 place-items-center self-center rounded-md text-muted-foreground opacity-70 transition-all hover:bg-primary/10 hover:text-primary group-hover:opacity-100 lg:h-7 lg:w-7 lg:min-h-0 lg:min-w-0"
           >
-            <MessageCircle className="h-3.5 w-3.5" />
+            <MessageCircle className="h-4 w-4 lg:h-3.5 lg:w-3.5" />
           </button>
         </>
       )}
@@ -106,9 +128,10 @@ export function MembersPanel({ roomId }: { roomId: string }) {
   const { state, startDM, closeDM, dmChannelFor, isDmUnread, dmUnreadCount } = useChat();
   const { user: authUser } = useAuth();
   const { profiles } = useRemoteProfiles();
+  const navigate = useNavigate();
+  const { items: notifs, unread: unreadCount, markAllRead, markOne, markDmChannelRead } = useNotifications();
   const [showAllOffline, setShowAllOffline] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [notifs, setNotifs] = useState<FeedNotification[]>([]);
   const [friendIds, setFriendIds] = useState<string[]>([]);
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -139,26 +162,6 @@ export function MembersPanel({ roomId }: { roomId: string }) {
   const meId = authUser?.id;
 
   useEffect(() => {
-    if (!meId) return;
-    async function load() {
-      const { data } = await supabase
-        .from("notifications")
-        .select("*")
-        .eq("user_id", meId as string)
-        .in("kind", ["friend_post", "friend_comment"])
-        .order("created_at", { ascending: false })
-        .limit(20);
-      setNotifs((data ?? []) as FeedNotification[]);
-    }
-    load();
-    const ch = supabase
-      .channel(`notif-${meId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "notifications", filter: `user_id=eq.${meId}` }, () => load())
-      .subscribe();
-    return () => { supabase.removeChannel(ch); };
-  }, [meId]);
-
-  useEffect(() => {
     const open = () => setSheetOpen(true);
     window.addEventListener("open-members-panel", open);
     return () => window.removeEventListener("open-members-panel", open);
@@ -183,11 +186,20 @@ export function MembersPanel({ roomId }: { roomId: string }) {
     return () => { supabase.removeChannel(ch); };
   }, [meId]);
 
-  const unreadCount = notifs.filter(n => !n.read).length;
+  const usersByIdForNotifs: Record<string, User> = { ...state.users, ...profiles };
 
-  async function markAllRead() {
-    if (!meId || unreadCount === 0) return;
-    await supabase.from("notifications").update({ read: true }).eq("user_id", meId).eq("read", false);
+  async function onNotificationActivate(id: string) {
+    const n = notifs.find(item => item.id === id);
+    if (!n) return;
+
+    if (n.target_type === "dm" && n.target_id && n.actor_id) {
+      markDmChannelRead(n.target_id);
+      openDM(n.actor_id);
+      return;
+    }
+
+    await markOne(n.id);
+    await navigateForNotification(n, navigate, usersByIdForNotifs);
   }
 
   const room = state.rooms[roomId];
@@ -273,17 +285,20 @@ export function MembersPanel({ roomId }: { roomId: string }) {
 
   if (!room) return null;
 
-  const renderMemberRow = (id: string, onClick: () => void) => {
+  const renderMemberRow = (id: string, onClick: () => void, opts?: { offline?: boolean }) => {
     const u = usersById[id];
     if (!u) return null;
-    const lobbyMod = state.moderation?.["lobby"]?.[id];
-    const muted = !!(lobbyMod?.mutedUntil && lobbyMod.mutedUntil > Date.now());
+    const channelMod = state.moderation?.[roomId]?.[id];
+    const muted = !!(channelMod?.mutedUntil && channelMod.mutedUntil > Date.now());
+    const isFriend = friendIds.includes(id);
     return (
       <MemberRow
         id={id}
         role={room.roles[id] || "member"}
         user={u}
         muted={muted}
+        isFriend={isFriend}
+        isOffline={opts?.offline}
         onClick={onClick}
       />
     );
@@ -394,22 +409,28 @@ export function MembersPanel({ roomId }: { roomId: string }) {
             ) : (
               notifs.map((n) => {
                 const actor = n.actor_id ? (usersById[n.actor_id] ?? profiles[n.actor_id]) : null;
-                const verb = n.kind === "friend_post" ? "shared a new post" : "commented on a post";
-                const preview = n.payload?.text;
+                const body = previewText(n.payload);
                 return (
-                  <DropdownMenuItem key={n.id} asChild className={!n.read ? "bg-primary/5" : ""}>
-                    <Link to="/feed" className="flex items-start gap-2 py-2">
+                  <DropdownMenuItem
+                    key={n.id}
+                    className={!n.read ? "bg-primary/5" : ""}
+                    onSelect={(e) => {
+                      e.preventDefault();
+                      void onNotificationActivate(n.id);
+                    }}
+                  >
+                    <div className="flex items-start gap-2 py-2">
                       {actor ? <Avatar user={actor} size={28} /> : <div className="h-7 w-7 rounded-full bg-muted" />}
                       <div className="min-w-0 flex-1 leading-tight">
                         <div className="text-xs">
-                          <span className="font-semibold">{actor?.name ?? "A friend"}</span>{" "}
-                          <span className="text-muted-foreground">{verb}</span>
+                          <span className="font-semibold">{actor?.name ?? "Someone"}</span>{" "}
+                          <span className="text-muted-foreground">{notificationKindLabel(n.kind)}</span>
                         </div>
-                        {preview && <div className="truncate text-[11px] text-muted-foreground">{preview}</div>}
-                        <div className="text-[10px] text-muted-foreground/70">{new Date(n.created_at).toLocaleString()}</div>
+                        {body && <div className="truncate text-[11px] text-muted-foreground">{body}</div>}
+                        <div className="text-[10px] text-muted-foreground/70">{timeAgo(n.created_at)} ago</div>
                       </div>
                       {!n.read && <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-primary" />}
-                    </Link>
+                    </div>
                   </DropdownMenuItem>
                 );
               })
@@ -522,7 +543,7 @@ export function MembersPanel({ roomId }: { roomId: string }) {
               onClick={() => setTab(t.key)}
               title={t.label}
               aria-pressed={active}
-              className={`flex min-w-0 flex-1 items-center justify-center gap-1 rounded-full px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+              className={`flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1 rounded-full px-2 py-2 text-[11px] font-semibold transition-colors ${
                 active
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:bg-white/5 hover:text-foreground"
@@ -559,7 +580,7 @@ export function MembersPanel({ roomId }: { roomId: string }) {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={`Search ${tab}…`}
-            className="w-full rounded-full bg-white/5 py-1.5 pl-8 pr-8 text-xs text-foreground placeholder:text-muted-foreground outline-none ring-1 ring-border focus:ring-primary"
+            className="min-h-11 w-full rounded-full bg-white/5 py-2 pl-8 pr-8 text-xs text-foreground placeholder:text-muted-foreground outline-none ring-1 ring-border focus:ring-primary"
           />
           {search && (
             <button
@@ -575,7 +596,7 @@ export function MembersPanel({ roomId }: { roomId: string }) {
 
       {/* Tab content */}
       {tab === "friends" ? (
-        <div className="flex-1 space-y-1 overflow-y-auto px-3 pb-4 pt-2">
+        <div className="flex-1 space-y-[2px] overflow-y-auto px-1 pb-2 pt-0.5">
           {friendIds.filter(matchesQuery).length === 0 ? (
             <p className="px-3 py-8 text-center text-xs text-muted-foreground">
               {q ? "No friends match your search." : "No friends yet. Add some from the feed or click a member to start."}
@@ -595,7 +616,7 @@ export function MembersPanel({ roomId }: { roomId: string }) {
                 return (
                   <div
                     key={id}
-                    className={activeInRoom ? "rounded-xl ring-1 ring-primary/40 bg-primary/5" : ""}
+                    className={activeInRoom ? "rounded-md ring-1 ring-primary/40 bg-primary/5" : ""}
                     title={activeInRoom ? "Active in this room" : undefined}
                   >
                     {renderMemberRow(id, () => openDM(id))}
@@ -605,7 +626,7 @@ export function MembersPanel({ roomId }: { roomId: string }) {
           )}
         </div>
       ) : tab === "bots" ? (
-        <div className="flex-1 space-y-1 overflow-y-auto px-3 pb-4 pt-2">
+        <div className="flex-1 space-y-[2px] overflow-y-auto px-1 pb-2 pt-0.5">
           {onlineBots.length === 0 ? (
             <p className="px-3 py-6 text-center text-xs text-muted-foreground">
               {q ? "No bots match your search." : "No bots available."}
@@ -618,8 +639,12 @@ export function MembersPanel({ roomId }: { roomId: string }) {
         </div>
       ) : (
         // Users tab — in merged mode bots are included via `online`/`offline`; in split mode bots are excluded.
-        <div className="flex-1 space-y-4 overflow-y-auto px-3 pb-4 pt-2">
-          <div className="space-y-1">
+        <div className="flex-1 space-y-1 overflow-y-auto px-1 pb-2 pt-0.5 lg:space-y-[2px]">
+          <div className="space-y-[2px]">
+            <div className="flex h-auto min-h-0 items-center gap-1 px-0.5 pb-0 text-[10px] font-bold uppercase tracking-wider text-emerald-400/90 lg:h-[22px] lg:min-h-[22px]">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden />
+              Online — {(effectiveMode === "split" ? onlineUsers : online).length}
+            </div>
             {(effectiveMode === "split" ? onlineUsers : online).length === 0 ? (
               <p className="px-3 py-6 text-center text-xs text-muted-foreground">
                 {q ? "No users match your search." : "No users online."}
@@ -633,12 +658,13 @@ export function MembersPanel({ roomId }: { roomId: string }) {
 
           {(effectiveMode === "split" ? offlineUsers : offline).length > 0 && (
             <div>
-              <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-muted-foreground/60">
+              <div className="flex h-auto min-h-0 items-center gap-1 px-0.5 pb-0 text-[10px] font-bold uppercase tracking-wider text-muted-foreground/60 lg:h-[22px] lg:min-h-[22px]">
+                <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/40" aria-hidden />
                 Offline — {(effectiveMode === "split" ? offlineSortedUsers : offlineSorted).length}
               </div>
-              <div className="space-y-1 opacity-60">
+              <div className="space-y-[2px]">
                 {(effectiveMode === "split" ? offlineUsers : offline).map((id) => (
-                  <div key={id}>{renderMemberRow(id, () => openDM(id))}</div>
+                  <div key={id}>{renderMemberRow(id, () => openDM(id), { offline: true })}</div>
                 ))}
               </div>
               {(effectiveMode === "split" ? hiddenOfflineUsers : hiddenOffline) > 0 && (
