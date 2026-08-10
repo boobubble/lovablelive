@@ -5,6 +5,7 @@ import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { isReservedSlug } from "@/lib/reserved-routes";
 import { slugify, slugifyPageSlug, validatePageSlug, assertUniquePageSlug } from "@/lib/page-slug";
 import { fetchPublishedPageBySlug, buildPublicCmsPageHtml } from "@/lib/fetch-published-page";
+import { loadRelatedChatRoomsForPage } from "@/lib/pages-cms/related-chat-rooms";
 import { withRateLimit } from "./rate-limit-middleware";
 import { findSlugConflicts } from "@/lib/pages-cms/slug-conflicts";
 import {
@@ -18,6 +19,8 @@ import { buildCustomPageWriteRow } from "@/lib/pages-cms/page-write";
 import { resolveCmsSeoSource } from "@/lib/pages-cms/seo-source";
 import { deriveContentStatus, computeSeoScore } from "@/lib/pages-cms/template-engine";
 import { recalculateInternalLinkCount } from "@/lib/pages-cms/internal-links";
+import { syncRelatedChatRoomsToInternalLinks } from "@/lib/pages-cms/related-chat-rooms-sync";
+import { parseRelatedChatRoomsConfig } from "@/lib/pages-cms/related-chat-rooms-config";
 
 export { slugify } from "@/lib/page-slug";
 export { isPubliclyVisibleStatus };
@@ -228,6 +231,15 @@ export const savePage = createServerFn({ method: "POST" })
           { onConflict: "from_slug" },
         );
       }
+      // Keep page_internal_links graph in sync with manual Related Chat Rooms picks.
+      if (data.related_chat_rooms !== undefined) {
+        await syncRelatedChatRoomsToInternalLinks(
+          sb,
+          data.id,
+          parseRelatedChatRoomsConfig(data.related_chat_rooms),
+          { sourceSlug: slug },
+        );
+      }
       await sb.from("page_history").insert({
         page_id: data.id,
         action: "update",
@@ -251,6 +263,14 @@ export const savePage = createServerFn({ method: "POST" })
       .select("id")
       .single();
     if (error) throw new Error(error.message);
+    if (data.related_chat_rooms !== undefined) {
+      await syncRelatedChatRoomsToInternalLinks(
+        sb,
+        ins.id,
+        parseRelatedChatRoomsConfig(data.related_chat_rooms),
+        { sourceSlug: slug },
+      );
+    }
     await sb.from("page_history").insert({
       page_id: ins.id,
       action: "create",
@@ -259,7 +279,6 @@ export const savePage = createServerFn({ method: "POST" })
     } as never);
     return { ok: true, id: ins.id, slug, content_status, seo_score };
   });
-
 export const deletePage = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, withRateLimit("admin.write")])
   .inputValidator((input) => z.object({ id: z.string().uuid() }).parse(input))
@@ -324,6 +343,45 @@ export const listPageInternalLinks = createServerFn({ method: "GET" })
       /** Cache only — not editable. */
       internal_links_json: page?.internal_links_json ?? null,
     };
+  });
+
+/** Published + indexable Custom Pages for Related Chat Rooms target picker. */
+export const listRelatedChatRoomTargets = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth, withRateLimit("admin.read")])
+  .inputValidator((input) =>
+    z.object({
+      excludePageId: z.string().uuid().optional(),
+      q: z.string().max(80).optional(),
+      limit: z.number().int().min(1).max(200).default(100),
+    }).parse(input ?? {}),
+  )
+  .handler(async ({ data, context }) => {
+    await assertAdmin(context.userId);
+    const sb = await getSupabaseAdmin();
+    let q = sb
+      .from("custom_pages")
+      .select("id,slug,title,h1,page_type,country_id")
+      .eq("status", "published")
+      .eq("noindex", false)
+      .order("title", { ascending: true })
+      .limit(data.limit);
+    if (data.excludePageId) q = q.neq("id", data.excludePageId);
+    const term = data.q?.trim();
+    if (term) {
+      const safe = term.replace(/[%_,]/g, "");
+      if (safe) q = q.or(`title.ilike.%${safe}%,slug.ilike.%${safe}%`);
+    }
+    const { data: rows, error } = await q;
+    if (error) throw new Error(error.message);
+    return (rows ?? []).map((r) => ({
+      id: r.id,
+      slug: r.slug,
+      title: r.title,
+      h1: r.h1,
+      page_type: r.page_type,
+      country_id: r.country_id,
+      href: `/${r.slug}`,
+    }));
   });
 
 // ===== Import / Export =====
@@ -473,8 +531,11 @@ export const getPublishedPage = createServerFn({ method: "POST" })
     const sb = await getSupabaseAdmin();
     const page = await fetchPublishedPageBySlug(sb, data.slug);
     if (!page) return null;
-    const publicHtml = await buildPublicCmsPageHtml(sb, page);
-    return { ...page, publicHtml };
+    const [publicHtml, relatedChatRooms] = await Promise.all([
+      buildPublicCmsPageHtml(sb, page),
+      loadRelatedChatRoomsForPage(sb, page),
+    ]);
+    return { ...page, publicHtml, relatedChatRooms };
   });
 
 export const listPublishedPages = createServerFn({ method: "GET" })

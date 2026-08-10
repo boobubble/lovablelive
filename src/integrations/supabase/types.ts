@@ -2229,6 +2229,7 @@ export type Database = {
           parent_page_id: string | null
           primary_keyword: string | null
           published_at: string | null
+          related_chat_rooms: Json | null
           scheduled_at: string | null
           schema_jsonld: Json | null
           secondary_keywords: string[]
@@ -2281,6 +2282,7 @@ export type Database = {
           parent_page_id?: string | null
           primary_keyword?: string | null
           published_at?: string | null
+          related_chat_rooms?: Json | null
           scheduled_at?: string | null
           schema_jsonld?: Json | null
           secondary_keywords?: string[]
@@ -2333,6 +2335,7 @@ export type Database = {
           parent_page_id?: string | null
           primary_keyword?: string | null
           published_at?: string | null
+          related_chat_rooms?: Json | null
           scheduled_at?: string | null
           schema_jsonld?: Json | null
           secondary_keywords?: string[]
@@ -5153,6 +5156,7 @@ export type Database = {
           page_id: string
           rule_id: string | null
           sort_order: number
+          source: string | null
           target_page_id: string | null
           target_url: string
           updated_at: string
@@ -5166,6 +5170,7 @@ export type Database = {
           page_id: string
           rule_id?: string | null
           sort_order?: number
+          source?: string | null
           target_page_id?: string | null
           target_url: string
           updated_at?: string
@@ -5179,6 +5184,7 @@ export type Database = {
           page_id?: string
           rule_id?: string | null
           sort_order?: number
+          source?: string | null
           target_page_id?: string | null
           target_url?: string
           updated_at?: string
